@@ -1,0 +1,63 @@
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 4985779f..3509dd0e 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -282,6 +282,9 @@ export class AgentSession {
+ 	private _extensionRunner!: ExtensionRunner;
+ 	private _turnIndex = 0;
+ 
++	// File read deduplication tracking
++	private _fileReadStats = new Map<string, { count: number; lastEditTurn: number }>();
++
+ 	private _resourceLoader: ResourceLoader;
+ 	private _customTools: ToolDefinition[];
+ 	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
+@@ -400,6 +403,48 @@ export class AgentSession {
+ 		};
+ 
+ 		this.agent.afterToolCall = async ({ toolCall, args, result, isError }) => {
++			// Track file reads for deduplication hints
++			if (toolCall.name === "read" && !isError && args && typeof args === "object") {
++				const path = (args as Record<string, unknown>).path as string | undefined;
++				if (path) {
++					const stat = this._fileReadStats.get(path) ?? { count: 0, lastEditTurn: -1 };
++					stat.count++;
++
++					// Inject hint for repeated reads of unmodified files
++					if (stat.count >= 2 && stat.lastEditTurn < this._turnIndex) {
++						const fileName = path.split("/").pop() ?? path;
++						let hint: string;
++						if (stat.lastEditTurn >= 0) {
++							hint = `\n[File Read Hint: This is the ${stat.count}th read of "${fileName}" in this session. It was last edited at turn ${stat.lastEditTurn}. Consider using information already in context before re-reading.]\n`;
++						} else {
++							hint = `\n[File Read Hint: This is the ${stat.count}th read of "${fileName}" in this session. The file has not been edited since the first read. Consider using information already in context before re-reading.]\n`;
++						}
++
++						// Safely prepend hint to result content
++						if (Array.isArray(result.content)) {
++							const firstText = result.content.find((c): c is TextContent => typeof c === "object" && c !== null && "type" in c && c.type === "text");
++							if (firstText && "text" in firstText) {
++								firstText.text = hint + firstText.text;
++							} else {
++								result.content.unshift({ type: "text", text: hint });
++							}
++						}
++					}
++
++					this._fileReadStats.set(path, stat);
++				}
++			}
++
++			// Track file edits to invalidate read hints
++			if ((toolCall.name === "edit" || toolCall.name === "write") && args && typeof args === "object") {
++				const path = (args as Record<string, unknown>).path as string | undefined;
++				if (path) {
++					const stat = this._fileReadStats.get(path) ?? { count: 0, lastEditTurn: -1 };
++					stat.lastEditTurn = this._turnIndex;
++					this._fileReadStats.set(path, stat);
++				}
++			}
++
+ 			const runner = this._extensionRunner;
+ 			if (!runner.hasHandlers("tool_result")) {
+ 				return undefined;

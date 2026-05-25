@@ -94,7 +94,15 @@ export function transformMessages<TApi extends Api>(
 				assistantMsg.api === model.api &&
 				assistantMsg.model === model.id;
 
-			const transformedContent = assistantMsg.content.flatMap((block) => {
+			// Handle case where content is a string (e.g., from DeepSeek model)
+			// Convert to array format expected by the rest of the code
+			const contentArray = Array.isArray(assistantMsg.content)
+				? assistantMsg.content
+				: typeof assistantMsg.content === "string"
+					? [{ type: "text" as const, text: assistantMsg.content }]
+					: [];
+
+			const transformedContent = contentArray.flatMap((block) => {
 				if (block.type === "thinking") {
 					// Redacted thinking is opaque encrypted content, only valid for the same model.
 					// Drop it for cross-model to avoid API errors.
