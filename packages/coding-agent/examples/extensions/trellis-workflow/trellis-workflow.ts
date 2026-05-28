@@ -381,39 +381,6 @@ export default function trellisWorkflowExtension(pi: ExtensionAPI): void {
 	});
 
 	// =========================================================================
-	// User Prompt Submit: Inject workflow state
-	// =========================================================================
-
-	pi.on("input", async (_event, ctx) => {
-		const root = findProjectRoot(ctx.cwd);
-		if (!root) return;
-
-		const runtime = loadSessionRuntime(root, contextKey);
-		if (!runtime) return;
-
-		// Determine status
-		let status = "no_task";
-		if (runtime.activeTask) {
-			const taskStatus = getTaskStatus(root, runtime.activeTask);
-			if (taskStatus) {
-				status = taskStatus;
-				runtime.taskStatus = taskStatus;
-				saveSessionRuntime(root, runtime);
-			}
-		}
-
-		// Get workflow state block
-		const stateBlock = getWorkflowStateBlock(root, status);
-		if (stateBlock) {
-			return {
-				context: `<workflow-state>\n${stateBlock}\n</workflow-state>`,
-			};
-		}
-
-		return null;
-	});
-
-	// =========================================================================
 	// Commands: New capabilities not in trellis.ts
 	// =========================================================================
 
@@ -584,6 +551,7 @@ export default function trellisWorkflowExtension(pi: ExtensionAPI): void {
 			if (!root) {
 				return {
 					content: [{ type: "text", text: "No project root found" }],
+					details: {},
 				};
 			}
 
@@ -591,6 +559,7 @@ export default function trellisWorkflowExtension(pi: ExtensionAPI): void {
 			if (!runtime) {
 				return {
 					content: [{ type: "text", text: "No session runtime found" }],
+					details: {},
 				};
 			}
 
@@ -616,6 +585,7 @@ export default function trellisWorkflowExtension(pi: ExtensionAPI): void {
 						),
 					},
 				],
+				details: {},
 			};
 		},
 	});
