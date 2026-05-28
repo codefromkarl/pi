@@ -1,0 +1,50 @@
+# Trellis Configuration
+# This file configures Trellis workflow behavior for your project.
+
+# Session recording
+session_commit_message: 'chore: record journal'
+max_journal_lines: 2000
+
+# Auto-commit for journal and task archive changes
+session_auto_commit: true
+
+# Task lifecycle hooks
+# Commands run after task lifecycle events
+# Environment variables available:
+#   - TASK_JSON_PATH: path to the task's task.json
+#   - TRELLIS_PROJECT_ROOT: project root directory
+#   - TRELLIS_HOOK_EVENT: the event name (after_create, after_start, etc.)
+hooks:
+  after_create:
+    - 'echo "Task created: $TASK_JSON_PATH"'
+    # Add your own hooks here, e.g.:
+    # - 'curl -X POST https://hooks.slack.com/... -d "text=Task created"'
+    # - 'python3 scripts/notify.py task-created $TASK_JSON_PATH'
+  
+  after_start:
+    - 'echo "Task started: $TASK_JSON_PATH"'
+    # - 'curl -X POST https://hooks.slack.com/... -d "text=Task started"'
+  
+  after_finish:
+    - 'echo "Task finished: $TASK_JSON_PATH"'
+    # - 'curl -X POST https://hooks.slack.com/... -d "text=Task finished"'
+  
+  after_archive:
+    - 'echo "Task archived: $TASK_JSON_PATH"'
+    # - 'curl -X POST https://hooks.slack.com/... -d "text=Task archived"'
+
+# Package declarations for monorepos
+# packages:
+#   frontend:
+#     path: packages/frontend
+#   backend:
+#     path: packages/backend
+#   docs:
+#     path: docs-site
+#     type: submodule
+#
+# default_package: frontend
+
+# Codex-specific settings
+# codex:
+#   dispatch_mode: inline  # or "sub-agent"

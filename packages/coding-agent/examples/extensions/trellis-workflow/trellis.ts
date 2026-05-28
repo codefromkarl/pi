@@ -1,0 +1,1256 @@
+/**
+ * Trellis Workflow Extension for Pi
+ *
+ * Auto-detects project type and configures matching skills.
+ * Works as a global single-file extension.
+ */
+
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+const STORE_BASE = join(homedir(), ".claude", "skills-store");
+const TRELLIS_RUNTIME_DIR = ".trellis/.runtime";
+const SESSIONS_DIR = join(TRELLIS_RUNTIME_DIR, "sessions");
+
+interface Detector {
+	marker: string;
+	skills: string[];
+}
+
+// ---- Skills loaded in EVERY project (全局通用) ----
+const ALWAYS_SKILLS = [
+	"grill-me",
+	"trellis-before-dev",
+	"trellis-check",
+	"trellis-break-loop",
+	"trellis-update-spec",
+	"trellis-brainstorm",
+	"trellis-meta",
+	"gitnexus",
+	"gitnexus-cli",
+	"gitnexus-debugging",
+	"gitnexus-exploring",
+	"gitnexus-guide",
+	"gitnexus-impact-analysis",
+	"gitnexus-refactoring",
+	"codex-autoresearch",
+];
+
+// ---- Skills from .agents/skills/ (非 Claude skills store, pi auto-discovers) ----
+const AGENTS_SKILLS_BASE = join(homedir(), ".agents", "skills");
+
+// ---- Skills only loaded when project markers match (项目专项) ----
+const DETECTORS: Detector[] = [
+	{
+		marker: join("godot", "project.godot"),
+		skills: ["godot-dev", "godot-runtime-flow-auditor", "godot-ui-responsive-audit", "html-to-godot-ui-migration"],
+	},
+	{ marker: "pubspec.yaml", skills: ["flutter-game-dev"] },
+	{ marker: "Cargo.toml", skills: ["rtk-tdd", "tdd-rust"] },
+	{ marker: ".git", skills: ["rtk-triage"] },
+];
+
+// =============================================================================
+// Lifecycle Hooks Support
+// =============================================================================
+
+interface TaskLifecycleHook {
+	command: string;
+	timeout?: number;
+}
+
+interface TaskLifecycleHooks {
+	after_create?: TaskLifecycleHook[];
+	after_start?: TaskLifecycleHook[];
+	after_finish?: TaskLifecycleHook[];
+	after_archive?: TaskLifecycleHook[];
+}
+
+interface TrellisConfig {
+	hooks?: TaskLifecycleHooks;
+}
+
+function parseConfigForHooks(projectRoot: string): TrellisConfig {
+	const configPath = join(projectRoot, ".trellis/config.yaml");
+	if (!existsSync(configPath)) return {};
+
+	try {
+		const content = readFileSync(configPath, "utf-8");
+		const config: TrellisConfig = {};
+		const lines = content.split("\n");
+		let currentSection = "";
+		let currentSubSection = "";
+
+		for (const line of lines) {
+			const trimmed = line.trim();
+			if (!trimmed || trimmed.startsWith("#")) continue;
+
+			if (trimmed === "hooks:") {
+				currentSection = "hooks";
+				config.hooks = {};
+			} else if (currentSection === "hooks") {
+				if (trimmed.endsWith(":") && !trimmed.includes(" ")) {
+					currentSubSection = trimmed.replace(":", "");
+					if (config.hooks) {
+						(config.hooks as any)[currentSubSection] = [];
+					}
+				} else if (trimmed.startsWith("- ") && currentSubSection) {
+					const command = trimmed.slice(2).trim().replace(/['"]/g, "");
+					if (config.hooks && (config.hooks as any)[currentSubSection]) {
+						(config.hooks as any)[currentSubSection].push({ command });
+					}
+				}
+			}
+		}
+
+		return config;
+	} catch {
+		return {};
+	}
+}
+
+async function runLifecycleHooks(
+	projectRoot: string,
+	event: keyof TaskLifecycleHooks,
+	taskJsonPath: string,
+): Promise<void> {
+	const config = parseConfigForHooks(projectRoot);
+	const hooks = config.hooks?.[event];
+
+	if (!hooks || hooks.length === 0) return;
+
+	for (const hook of hooks) {
+		try {
+			const env = {
+				...process.env,
+				TASK_JSON_PATH: taskJsonPath,
+				TRELLIS_PROJECT_ROOT: projectRoot,
+				TRELLIS_HOOK_EVENT: event,
+			};
+
+			const proc = spawnSync("bash", ["-c", hook.command], {
+				cwd: projectRoot,
+				env,
+				encoding: "utf-8",
+				timeout: hook.timeout || 10000,
+			});
+
+			if (proc.status !== 0) {
+				console.warn(`Trellis hook ${event} failed: ${proc.stderr || proc.stdout}`);
+			}
+		} catch (err) {
+			console.warn(`Trellis hook ${event} error:`, err);
+		}
+	}
+}
+
+// =============================================================================
+// Session Runtime Support
+// =============================================================================
+
+interface SessionRuntime {
+	contextKey: string;
+	activeTask: string | null;
+	taskStatus: string | null;
+	lastUpdated: string;
+	projectRoot: string;
+}
+
+function getContextKey(): string {
+	return process.env.TRELLIS_CONTEXT_ID || randomUUID();
+}
+
+function ensureRuntimeDirs(projectRoot: string): void {
+	const runtimeDir = join(projectRoot, TRELLIS_RUNTIME_DIR);
+	const sessionsDir = join(projectRoot, SESSIONS_DIR);
+
+	if (!existsSync(runtimeDir)) mkdirSync(runtimeDir, { recursive: true });
+	if (!existsSync(sessionsDir)) mkdirSync(sessionsDir, { recursive: true });
+}
+
+function loadSessionRuntime(projectRoot: string, contextKey: string): SessionRuntime | null {
+	const filePath = join(projectRoot, SESSIONS_DIR, `${contextKey}.json`);
+	if (!existsSync(filePath)) return null;
+	try {
+		return JSON.parse(readFileSync(filePath, "utf-8"));
+	} catch {
+		return null;
+	}
+}
+
+function saveSessionRuntime(projectRoot: string, runtime: SessionRuntime): void {
+	ensureRuntimeDirs(projectRoot);
+	const filePath = join(projectRoot, SESSIONS_DIR, `${runtime.contextKey}.json`);
+	writeFileSync(filePath, JSON.stringify(runtime, null, 2));
+}
+
+function setActiveTaskInRuntime(projectRoot: string, contextKey: string, taskPath: string | null): void {
+	const runtime = loadSessionRuntime(projectRoot, contextKey) || {
+		contextKey,
+		activeTask: null,
+		taskStatus: null,
+		lastUpdated: new Date().toISOString(),
+		projectRoot,
+	};
+
+	runtime.activeTask = taskPath;
+	runtime.lastUpdated = new Date().toISOString();
+
+	if (taskPath) {
+		const taskJsonPath = join(projectRoot, taskPath, "task.json");
+		if (existsSync(taskJsonPath)) {
+			try {
+				const taskJson = JSON.parse(readFileSync(taskJsonPath, "utf-8"));
+				runtime.taskStatus = taskJson.status || null;
+			} catch {
+				runtime.taskStatus = null;
+			}
+		}
+	} else {
+		runtime.taskStatus = null;
+	}
+
+	saveSessionRuntime(projectRoot, runtime);
+}
+
+// Initialize context key for this session
+const sessionContextKey = getContextKey();
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+function findProjectRoot(cwd: string): string | null {
+	let dir = resolve(cwd);
+	const root = resolve("/");
+	while (dir !== root) {
+		if (existsSync(join(dir, ".git")) || existsSync(join(dir, ".trellis"))) return dir;
+		const parent = resolve(dir, "..");
+		if (parent === dir) break;
+		dir = parent;
+	}
+	return null;
+}
+
+function getRelevantSkillNames(cwd: string): string[] {
+	if (!existsSync(STORE_BASE)) return [];
+
+	const names = new Set<string>();
+
+	// Always-on skills: load for EVERY project
+	for (const s of ALWAYS_SKILLS) {
+		names.add(s);
+	}
+
+	// Project-specific skills: check markers
+	const root = findProjectRoot(cwd);
+	if (root) {
+		for (const d of DETECTORS) {
+			if (!existsSync(join(root, d.marker))) continue;
+			for (const s of d.skills) {
+				names.add(s);
+			}
+		}
+	}
+
+	return Array.from(names);
+}
+
+function getSkillStorePaths(skillNames: string[]): string[] {
+	const paths: string[] = [];
+	for (const name of skillNames) {
+		// 优先从 Claude skills store 查找
+		const p = join(STORE_BASE, name);
+		if (existsSync(join(p, "SKILL.md"))) {
+			paths.push(p);
+			continue;
+		}
+		// 回退到 .agents/skills/（pi 的全局 skill 目录）
+		const fallback = join(AGENTS_SKILLS_BASE, name);
+		if (existsSync(join(fallback, "SKILL.md"))) {
+			paths.push(fallback);
+		}
+	}
+	return paths;
+}
+
+// =============================================================================
+// Extension
+// =============================================================================
+
+export default function trellisExtension(pi: ExtensionAPI): void {
+	// ---- resources_discover: register skills from store ----
+	pi.on("resources_discover", async (event) => {
+		const names = getRelevantSkillNames(event.cwd);
+		if (names.length === 0) return;
+
+		const paths = getSkillStorePaths(names);
+		if (paths.length === 0) return;
+
+		return { skillPaths: paths };
+	});
+
+	// ---- task management commands ----
+
+	pi.registerCommand("trellis:setup-skills", {
+		description: "Show loaded skills info",
+		handler: async (_args, ctx) => {
+			const names = getRelevantSkillNames(ctx.cwd);
+			const paths = getSkillStorePaths(names);
+			if (paths.length > 0) {
+				const loaded = paths.map((p) => p.split("/").pop());
+				ctx.ui.notify(`Auto-detected skills (${loaded.length}): ${loaded.join(", ")}`, "info");
+			} else if (existsSync(STORE_BASE)) {
+				ctx.ui.notify("No project-specific skills detected for this directory", "info");
+			} else {
+				ctx.ui.notify("Skills store not found at ~/.claude/skills-store/", "warning");
+			}
+		},
+	});
+
+	pi.registerCommand("trellis", {
+		description: "Show current Trellis workflow status",
+		handler: async (_args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				ctx.ui.notify("No project root found (no .git or .trellis)", "warning");
+				return;
+			}
+			const names = getRelevantSkillNames(ctx.cwd);
+			ctx.ui.notify(
+				`Project root: ${root}\n` +
+					`Detected skills: ${names.length > 0 ? names.join(", ") : "(none)"}\n` +
+					`Store: ${STORE_BASE}`,
+				"info",
+			);
+		},
+	});
+
+	pi.registerCommand("trellis:create", {
+		description: "Create a new Trellis task with lifecycle hooks: /trellis:create <title> [--slug <name>]",
+		handler: async (args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				ctx.ui.notify("No project root found", "warning");
+				return;
+			}
+			if (!args?.trim()) {
+				ctx.ui.notify("Usage: /trellis:create <title> [--slug <name>]", "warning");
+				return;
+			}
+			const title = args.trim();
+			const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "create", title], {
+				cwd: root,
+				encoding: "utf-8",
+			});
+			if (proc.status !== 0) {
+				ctx.ui.notify(`Failed: ${proc.stderr || proc.stdout}`, "error");
+				return;
+			}
+
+			// Extract task path and set as active
+			const output = proc.stdout || "";
+			const match = output.match(/tasks\/[\S]+/);
+			if (match) {
+				const taskPath = `.trellis/${match[0]}`;
+				setActiveTaskInRuntime(root, sessionContextKey, taskPath);
+
+				// Run after_create hooks
+				const taskJsonPath = join(root, taskPath, "task.json");
+				await runLifecycleHooks(root, "after_create", taskJsonPath);
+
+				ctx.ui.notify(`Task created: ${title}\nActive task: ${taskPath}`, "info");
+			} else {
+				ctx.ui.notify(`Task created: ${title}`, "info");
+			}
+		},
+	});
+
+	pi.registerCommand("trellis:list", {
+		description: "List active Trellis tasks",
+		handler: async (_args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				ctx.ui.notify("No project root", "warning");
+				return;
+			}
+			const tasksDir = join(root, ".trellis", "tasks");
+			if (!existsSync(tasksDir)) {
+				ctx.ui.notify("No tasks directory", "info");
+				return;
+			}
+			try {
+				const dirs = readdirSync(tasksDir, { withFileTypes: true });
+				const tasks = dirs
+					.filter((d) => d.isDirectory() && d.name !== "archive" && !d.name.startsWith("."))
+					.map((d) => d.name);
+				ctx.ui.notify(`Tasks (${tasks.length}):\n${tasks.join("\n")}`, "info");
+			} catch {
+				ctx.ui.notify("Could not read tasks", "warning");
+			}
+		},
+	});
+
+	pi.registerCommand("trellis:start", {
+		description: "Set active task with lifecycle hooks: /trellis:start <task-name>",
+		handler: async (args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root || !args?.trim()) {
+				ctx.ui.notify("Usage: /trellis:start <task-name>", "warning");
+				return;
+			}
+			const taskName = args.trim();
+			const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "start", taskName], {
+				cwd: root,
+				encoding: "utf-8",
+			});
+
+			if (proc.status !== 0) {
+				ctx.ui.notify(`Failed: ${proc.stderr || proc.stdout}`, "error");
+				return;
+			}
+
+			// Set active task in runtime
+			const taskPath = `.trellis/tasks/${taskName}`;
+			setActiveTaskInRuntime(root, sessionContextKey, taskPath);
+
+			// Run after_start hooks
+			const taskJsonPath = join(root, taskPath, "task.json");
+			await runLifecycleHooks(root, "after_start", taskJsonPath);
+
+			ctx.ui.notify(`Task started: ${taskName}\nActive task: ${taskPath}`, "info");
+		},
+	});
+
+	pi.registerCommand("trellis:archive", {
+		description: "Archive a task with lifecycle hooks: /trellis:archive <task-name>",
+		handler: async (args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root || !args?.trim()) {
+				ctx.ui.notify("Usage: /trellis:archive <task-name>", "warning");
+				return;
+			}
+			const taskName = args.trim();
+			const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "archive", taskName], {
+				cwd: root,
+				encoding: "utf-8",
+			});
+
+			if (proc.status !== 0) {
+				ctx.ui.notify(`Failed: ${proc.stderr || proc.stdout}`, "error");
+				return;
+			}
+
+			// Run after_archive hooks
+			const taskJsonPath = join(root, ".trellis/tasks", taskName, "task.json");
+			await runLifecycleHooks(root, "after_archive", taskJsonPath);
+
+			// Clear active task if it was the archived task
+			const runtime = loadSessionRuntime(root, sessionContextKey);
+			if (runtime?.activeTask?.includes(taskName)) {
+				setActiveTaskInRuntime(root, sessionContextKey, null);
+			}
+
+			ctx.ui.notify(`Archived: ${taskName}`, "info");
+		},
+	});
+
+	pi.registerCommand("trellis:journal", {
+		description: "Record journal entry: /trellis:journal <title>",
+		handler: async (args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root || !args?.trim()) {
+				ctx.ui.notify("Usage: /trellis:journal <title>", "warning");
+				return;
+			}
+			const git = spawnSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, encoding: "utf-8" });
+			const commit = (git.stdout ?? "").trim();
+			const summary = `Journal from pi session`;
+			const proc = spawnSync(
+				"python3",
+				[
+					join(root, ".trellis", "scripts", "add_session.py"),
+					"--title",
+					args.trim(),
+					"--commit",
+					commit,
+					"--summary",
+					summary,
+				],
+				{ cwd: root, encoding: "utf-8" },
+			);
+			ctx.ui.notify(
+				proc.status === 0 ? `Journal recorded: ${args.trim()}` : `Failed: ${proc.stderr || proc.stdout}`,
+				proc.status === 0 ? "info" : "error",
+			);
+		},
+	});
+
+	pi.registerCommand("trellis:finish-work", {
+		description: "Wrap up session: archive task + record journal (run after Phase 3.4 commits)",
+		handler: async (_args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				ctx.ui.notify("No project root found", "warning");
+				return;
+			}
+
+			// Step 1: 获取当前状态
+			const statusProc = spawnSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf-8" });
+			const statusOutput = (statusProc.stdout ?? "").trim();
+			const logProc = spawnSync("git", ["log", "--oneline", "-10"], { cwd: root, encoding: "utf-8" });
+			const recentCommits = (logProc.stdout ?? "").trim();
+
+			// 获取当前活跃 task
+			const currentProc = spawnSync(
+				"python3",
+				[join(root, ".trellis", "scripts", "task.py"), "current", "--source"],
+				{
+					cwd: root,
+					encoding: "utf-8",
+					timeout: 5000,
+				},
+			);
+			const currentOutput = (currentProc.stdout ?? "").trim();
+			let activeTaskDir: string | null = null;
+			let activeTaskName: string | null = null;
+			if (currentProc.status === 0 && currentOutput) {
+				const match = currentOutput.match(/tasks\/[\S]+/);
+				if (match) {
+					activeTaskDir = match[0];
+					activeTaskName = activeTaskDir.split("/").pop() ?? null;
+				}
+			}
+
+			// Step 2: 检查工作区是否干净（排除 .trellis/ 路径）
+			const dirtyLines = statusOutput.split("\n").filter((line) => {
+				const path = line.slice(3).trim();
+				return path && !path.startsWith(".trellis/");
+			});
+
+			if (dirtyLines.length > 0) {
+				ctx.ui.notify(`❌ 工作区有未提交的代码变更，请先完成 Phase 3.4 提交：\n${dirtyLines.join("\n")}`, "error");
+				return;
+			}
+
+			// Step 3: 归档 task
+			let archiveResult = "";
+			if (activeTaskName) {
+				const archiveProc = spawnSync(
+					"python3",
+					[join(root, ".trellis", "scripts", "task.py"), "archive", activeTaskName],
+					{
+						cwd: root,
+						encoding: "utf-8",
+						timeout: 15000,
+					},
+				);
+				if (archiveProc.status === 0) {
+					archiveResult = `✅ 已归档: ${activeTaskName}`;
+				} else {
+					archiveResult = `⚠️ 归档失败: ${archiveProc.stderr || archiveProc.stdout}`;
+				}
+			} else {
+				archiveResult = "(无活跃 task，跳过归档)";
+			}
+
+			// Step 4: 记录会话日志
+			// 从最近 commit 中提取 work commits（排除 archive/journal commit）
+			const commitHashes = recentCommits
+				.split("\n")
+				.map((line) => line.split(" ")[0])
+				.filter((h) => h && !h.startsWith("chore"))
+				.slice(0, 5)
+				.join(",");
+
+			const title = activeTaskName ? `Task: ${activeTaskName}` : "Session";
+			const journalProc = spawnSync(
+				"python3",
+				[
+					join(root, ".trellis", "scripts", "add_session.py"),
+					"--title",
+					title,
+					"--commit",
+					commitHashes || "HEAD",
+					"--summary",
+					"Session completed via trellis:finish-work",
+				],
+				{ cwd: root, encoding: "utf-8", timeout: 10000 },
+			);
+
+			const journalResult =
+				journalProc.status === 0
+					? "✅ 会话日志已记录"
+					: `⚠️ 日志记录失败: ${journalProc.stderr || journalProc.stdout}`;
+
+			// 汇总
+			ctx.ui.notify(
+				[
+					`🎉 Session wrap-up complete`,
+					``,
+					archiveResult,
+					journalResult,
+					``,
+					`Recent commits:\n${recentCommits.split("\n").slice(0, 5).join("\n")}`,
+				].join("\n"),
+				"info",
+			);
+		},
+	});
+
+	// =========================================================================
+	// Session Start: Initialize runtime context
+	// =========================================================================
+
+	pi.on("session_start", async (_event, ctx) => {
+		const root = findProjectRoot(ctx.cwd);
+		if (!root) return;
+
+		ensureRuntimeDirs(root);
+
+		// Load or create session runtime
+		let runtime = loadSessionRuntime(root, sessionContextKey);
+		if (!runtime) {
+			runtime = {
+				contextKey: sessionContextKey,
+				activeTask: null,
+				taskStatus: null,
+				lastUpdated: new Date().toISOString(),
+				projectRoot: root,
+			};
+			saveSessionRuntime(root, runtime);
+		}
+
+		// Try to resolve active task from task.py
+		const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
+			cwd: root,
+			encoding: "utf-8",
+			timeout: 5000,
+		});
+
+		if (proc.status === 0 && proc.stdout?.trim()) {
+			const match = proc.stdout.trim().match(/tasks\/[\S]+/);
+			if (match) {
+				const taskPath = `.trellis/${match[0]}`;
+				setActiveTaskInRuntime(root, sessionContextKey, taskPath);
+				runtime.activeTask = taskPath;
+			}
+		}
+	});
+
+	pi.registerCommand("trellis:session", {
+		description: "Show current session runtime information",
+		handler: async (_args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				ctx.ui.notify("No project root found", "warning");
+				return;
+			}
+
+			const runtime = loadSessionRuntime(root, sessionContextKey);
+			if (!runtime) {
+				ctx.ui.notify("No session runtime found", "info");
+				return;
+			}
+
+			ctx.ui.notify(
+				[
+					`Session Runtime:`,
+					`  Context Key: ${runtime.contextKey}`,
+					`  Active Task: ${runtime.activeTask || "(none)"}`,
+					`  Task Status: ${runtime.taskStatus || "(n/a)"}`,
+					`  Last Updated: ${runtime.lastUpdated}`,
+					`  Project Root: ${runtime.projectRoot}`,
+				].join("\n"),
+				"info",
+			);
+		},
+	});
+
+	pi.registerCommand("trellis:hooks", {
+		description: "Show configured task lifecycle hooks",
+		handler: async (_args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				ctx.ui.notify("No project root found", "warning");
+				return;
+			}
+
+			const config = parseConfigForHooks(root);
+			const hooks = config.hooks;
+
+			if (!hooks || Object.keys(hooks).length === 0) {
+				ctx.ui.notify(
+					[
+						"No hooks configured in .trellis/config.yaml",
+						"",
+						"To add hooks, add to .trellis/config.yaml:",
+						"",
+						"hooks:",
+						"  after_create:",
+						"    - 'echo Task created: $TASK_JSON_PATH'",
+						"  after_start:",
+						"    - 'echo Task started'",
+						"  after_finish:",
+						"    - 'echo Task finished'",
+						"  after_archive:",
+						"    - 'echo Task archived'",
+					].join("\n"),
+					"info",
+				);
+				return;
+			}
+
+			const lines = ["Current hooks configuration:"];
+			for (const [event, eventHooks] of Object.entries(hooks)) {
+				lines.push(`\n${event}:`);
+				for (const hook of eventHooks) {
+					lines.push(`  - ${hook.command}`);
+				}
+			}
+
+			ctx.ui.notify(lines.join("\n"), "info");
+		},
+	});
+
+	// =========================================================================
+	// Sub-Agent Dispatch Commands
+	// 读取 implement.jsonl / check.jsonl → 注入 spec 上下文 → dispatch sub-agent
+	// =========================================================================
+
+	function readJsonlLines(filePath: string): string[] {
+		if (!existsSync(filePath)) return [];
+		try {
+			const raw = readFileSync(filePath, "utf-8");
+			return raw.split("\n").filter((l) => l.trim() && !l.includes("_example"));
+		} catch {
+			return [];
+		}
+	}
+
+	function buildSpecContext(jsonlLines: string[], _cwd: string): string {
+		const specs: string[] = [];
+		for (const line of jsonlLines) {
+			try {
+				const entry = JSON.parse(line);
+				if (entry.file) specs.push(entry.file);
+			} catch {}
+		}
+		if (specs.length === 0) return "(none specified)";
+		return specs.map((s) => `  - ${s}`).join("\n");
+	}
+
+	pi.registerCommand("trellis:implement", {
+		description: "Dispatch trellis-implement sub-agent: /trellis:implement <task-dir>",
+		handler: async (args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				ctx.ui.notify("No project root found", "warning");
+				return;
+			}
+
+			let taskDir = args?.trim();
+			if (!taskDir) {
+				// 尝试从当前活跃 task 获取
+				const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
+					cwd: root,
+					encoding: "utf-8",
+					timeout: 5000,
+				});
+				if (proc.status === 0 && proc.stdout?.trim()) {
+					// 输出格式: "tasks/MM-DD-name from task.py current"
+					const match = proc.stdout.trim().match(/tasks\/[^\s]+/);
+					if (match) taskDir = join(root, ".trellis", match[0]);
+				}
+				if (!taskDir) {
+					ctx.ui.notify("Usage: /trellis:implement <task-dir> (or with an active task)", "warning");
+					return;
+				}
+			}
+
+			// 确保是绝对路径
+			const absTaskDir = taskDir.startsWith("/") ? taskDir : join(ctx.cwd, taskDir);
+
+			// 读取 prd.md
+			const prdPath = join(absTaskDir, "prd.md");
+			if (!existsSync(prdPath)) {
+				ctx.ui.notify(`prd.md not found at ${prdPath}`, "error");
+				return;
+			}
+			const prd = readFileSync(prdPath, "utf-8");
+
+			// 读取 implement.jsonl
+			const jsonlPath = join(absTaskDir, "implement.jsonl");
+			const jsonlLines = readJsonlLines(jsonlPath);
+			const specContext = buildSpecContext(jsonlLines, root);
+
+			// 读取 research 文件
+			const researchDir = join(absTaskDir, "research");
+			let researchRefs = "";
+			if (existsSync(researchDir)) {
+				try {
+					const files = readdirSync(researchDir).filter((f) => f.endsWith(".md"));
+					if (files.length > 0) {
+						researchRefs = `Research files:\n${files.map((f) => `  research/${f}`).join("\n")}`;
+					}
+				} catch {}
+			}
+
+			// 构建 agent prompt
+			const agentPrompt = [
+				`Implement the following task using the trellis-implement sub-agent.`,
+				``,
+				`## Task Directory`,
+				`${absTaskDir}`,
+				``,
+				`## Spec Files to Consult`,
+				`${specContext}`,
+				``,
+				researchRefs,
+				``,
+				`## Requirements (prd.md)`,
+				`${prd}`,
+				``,
+				`## Protocol`,
+				`1. Read all spec files first`,
+				`2. Read prd.md requirements`,
+				`3. Implement code per requirements`,
+				`4. Run project lint and type-check`,
+				`5. git commit changes`,
+				``,
+				`## Output`,
+				`Return structured: Completed summary + Files changed + Notes`,
+			]
+				.filter(Boolean)
+				.join("\n");
+
+			ctx.ui.notify(
+				`🚀 Dispatching trellis-implement sub-agent\n` +
+					`  Task: ${absTaskDir.split("/").pop()}\n` +
+					`  Specs: ${jsonlLines.length} files\n` +
+					`  Use worker agent with prompt below`,
+				"info",
+			);
+
+			// 通过 pi.sendUserMessage 通知 LLM
+			pi.sendUserMessage(agentPrompt, { deliverAs: "followUp" });
+		},
+	});
+
+	pi.registerCommand("trellis:check", {
+		description: "Dispatch trellis-check sub-agent: /trellis:check <task-dir>",
+		handler: async (args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				ctx.ui.notify("No project root found", "warning");
+				return;
+			}
+
+			let taskDir = args?.trim();
+			if (!taskDir) {
+				const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
+					cwd: root,
+					encoding: "utf-8",
+					timeout: 5000,
+				});
+				if (proc.status === 0 && proc.stdout?.trim()) {
+					const match = proc.stdout.trim().match(/tasks\/[^\s]+/);
+					if (match) taskDir = join(root, ".trellis", match[0]);
+				}
+				if (!taskDir) {
+					ctx.ui.notify("Usage: /trellis:check <task-dir> (or with an active task)", "warning");
+					return;
+				}
+			}
+
+			const absTaskDir = taskDir.startsWith("/") ? taskDir : join(ctx.cwd, taskDir);
+
+			// 读取 check.jsonl
+			const jsonlPath = join(absTaskDir, "check.jsonl");
+			const jsonlLines = readJsonlLines(jsonlPath);
+			const specContext = buildSpecContext(jsonlLines, root);
+
+			// 获取 git diff
+			const git = spawnSync("git", ["diff", "--name-only"], { cwd: root, encoding: "utf-8" });
+			const changedFiles = (git.stdout ?? "").trim();
+
+			const agentPrompt = [
+				`Quality-check the following task using the trellis-check sub-agent.`,
+				``,
+				`## Task Directory`,
+				`${absTaskDir}`,
+				``,
+				`## Spec Files to Consult`,
+				`${specContext}`,
+				``,
+				changedFiles ? `## Changed Files\n${changedFiles}` : "",
+				``,
+				`## Protocol`,
+				`1. Read all spec files first`,
+				`2. Review code changes against specs`,
+				`3. Fix any issues directly`,
+				`4. Run project lint and type-check`,
+				`5. Report findings`,
+			]
+				.filter(Boolean)
+				.join("\n");
+
+			ctx.ui.notify(
+				`🔍 Dispatching trellis-check sub-agent\n` +
+					`  Task: ${absTaskDir.split("/").pop()}\n` +
+					`  Specs: ${jsonlLines.length} files\n` +
+					`  Changes: ${changedFiles.split("\n").length} files`,
+				"info",
+			);
+
+			pi.sendUserMessage(agentPrompt, { deliverAs: "followUp" });
+		},
+	});
+
+	pi.registerCommand("trellis:research", {
+		description: "Dispatch trellis-research sub-agent: /trellis:research <topic>",
+		handler: async (args, ctx) => {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				ctx.ui.notify("No project root found", "warning");
+				return;
+			}
+
+			const parts = (args || "").trim().split(/\s+/);
+			if (parts.length < 1 || !parts[0]) {
+				ctx.ui.notify("Usage: /trellis:research <topic> [task-dir]", "warning");
+				return;
+			}
+
+			const topic = parts[0];
+			const explicitTaskDir = parts.slice(1).join(" ");
+
+			let taskDir = explicitTaskDir;
+			if (!taskDir) {
+				const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
+					cwd: root,
+					encoding: "utf-8",
+					timeout: 5000,
+				});
+				if (proc.status === 0 && proc.stdout?.trim()) {
+					const match = proc.stdout.trim().match(/tasks\/[^\s]+/);
+					if (match) taskDir = join(root, ".trellis", match[0]);
+				}
+			}
+
+			const absTaskDir = taskDir?.startsWith("/") ? taskDir : taskDir ? join(ctx.cwd, taskDir) : root;
+
+			const _agentPrompt = [
+				`Research the following topic using the trellis-research sub-agent.`,
+				``,
+				`## Topic`,
+				`${topic}`,
+				``,
+				`## Task Directory`,
+				`${absTaskDir}`,
+				``,
+				`## Protocol`,
+				`1. Search the codebase for relevant code`,
+				`2. Read key sections`,
+				`3. Write findings to {TASK_DIR}/research/{topic}.md`,
+				`4. Be fast — use Haiku's speed`,
+				``,
+				`## Output`,
+				`Structured research document with findings, key files, and recommendations.`,
+			].join("\n");
+
+			ctx.ui.notify(
+				`🔬 Dispatching trellis-research sub-agent\n` +
+					`  Topic: ${topic}\n` +
+					`  Task: ${absTaskDir.split("/").pop()}`,
+				"info",
+			);
+		},
+	});
+
+	// =========================================================================
+	// dispatch_subagent 工具：pi 版的 inject-subagent-context.py
+	// LLM 调用此工具 → 自动读取 JSONL + prd → 返回增强 prompt → LLM 传给 subagent
+	// =========================================================================
+
+	pi.registerTool({
+		name: "dispatch_subagent",
+		label: "Dispatch Trellis Sub-Agent",
+		description:
+			"Dispatch a trellis sub-agent (trellis-implement / trellis-check / trellis-research) " +
+			"with auto-injected spec context. " +
+			"Reads implement.jsonl / check.jsonl / prd.md from the active task directory, " +
+			"builds an enhanced prompt, and returns it for you to pass to the worker subagent. " +
+			"Usage: call this tool first, then use the worker subagent with the returned prompt.",
+		parameters: Type.Object({
+			agent_type: Type.String({
+				description:
+					"Sub-agent type: trellis-implement (implement code), " +
+					"trellis-check (quality check), " +
+					"trellis-research (explore codebase), " +
+					"trellis-sec-audit (security audit)",
+			}),
+			task: Type.String({
+				description:
+					"Task description for the sub-agent. E.g. 'Implement the auth module'" +
+					" or 'Review changes against specs'",
+			}),
+			task_dir: Type.Optional(
+				Type.String({
+					description:
+						"Task directory path. Auto-detected from active task if omitted. " + "E.g. .trellis/tasks/05-14-auth",
+				}),
+			),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const root = findProjectRoot(ctx.cwd);
+			if (!root) {
+				return {
+					content: [{ type: "text", text: "No project root found" }],
+					details: { error: "no_project_root" },
+				};
+			}
+
+			// 1. 定位 task 目录
+			let taskDir = params.task_dir;
+			if (!taskDir) {
+				const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
+					cwd: root,
+					encoding: "utf-8",
+					timeout: 5000,
+				});
+				if (proc.status === 0 && proc.stdout?.trim()) {
+					const match = proc.stdout.trim().match(/tasks\/[^\s]+/);
+					if (match) taskDir = join(root, ".trellis", match[0]);
+				}
+				if (!taskDir) {
+					return {
+						content: [{ type: "text", text: `No active task found. Create one first, or provide task_dir.` }],
+						details: { error: "no_active_task" },
+					};
+				}
+			}
+
+			const absTaskDir = taskDir.startsWith("/") ? taskDir : join(ctx.cwd, taskDir);
+			const agentType = params.agent_type;
+			const taskName = absTaskDir.split("/").pop() || "unknown";
+
+			// 2. 读取 JSONL（implement.jsonl 或 check.jsonl）
+			const jsonlPath = join(absTaskDir, `${agentType === "trellis-check" ? "check" : "implement"}.jsonl`);
+			const jsonlLines = readJsonlLines(jsonlPath);
+
+			// 3. 读取 spec 文件内容
+			const specContents: string[] = [];
+			for (const line of jsonlLines) {
+				try {
+					const entry = JSON.parse(line);
+					const filePath = entry.file;
+					if (!filePath) continue;
+
+					const fullPath = filePath.startsWith("/") ? filePath : join(root, filePath);
+					if (existsSync(fullPath)) {
+						const content = readFileSync(fullPath, "utf-8");
+						// 限制单个 spec 文件长度，防止 token 爆炸
+						const MAX_SPEC_TOKENS = 8000;
+						const truncated =
+							content.length > MAX_SPEC_TOKENS
+								? `${content.slice(0, MAX_SPEC_TOKENS)}\n... (truncated)`
+								: content;
+						specContents.push(`=== ${filePath} ===\n${truncated}`);
+					}
+				} catch {}
+			}
+
+			// 4. 读取 prd.md
+			const prdPath = join(absTaskDir, "prd.md");
+			const prdContent = existsSync(prdPath) ? readFileSync(prdPath, "utf-8") : null;
+
+			// 5. 读取 info.md
+			const infoPath = join(absTaskDir, "info.md");
+			const infoContent = existsSync(infoPath) ? readFileSync(infoPath, "utf-8") : null;
+
+			// 6. 读取 research 文件
+			const researchDir = join(absTaskDir, "research");
+			const researchContents: string[] = [];
+			if (existsSync(researchDir)) {
+				try {
+					const files = readdirSync(researchDir)
+						.filter((f) => f.endsWith(".md"))
+						.sort();
+					for (const f of files) {
+						const content = readFileSync(join(researchDir, f), "utf-8");
+						researchContents.push(`=== research/${f} ===\n${content}`);
+					}
+				} catch {}
+			}
+
+			// 7. 构建增强 prompt（等价于 inject-subagent-context.py 的输出）
+			const contextParts: string[] = [];
+			if (specContents.length > 0) contextParts.push(...specContents);
+			if (prdContent)
+				contextParts.push(`=== ${absTaskDir.split("/").pop()}/prd.md (Requirements) ===\n${prdContent}`);
+			if (infoContent)
+				contextParts.push(`=== ${absTaskDir.split("/").pop()}/info.md (Technical Design) ===\n${infoContent}`);
+			if (researchContents.length > 0) contextParts.push(...researchContents);
+
+			const contextBlock = contextParts.join("\n\n");
+			const hasContext = contextBlock.trim().length > 0;
+
+			let enhancedPrompt: string;
+			if (agentType === "trellis-implement") {
+				enhancedPrompt = [
+					`# Implement Agent Task`,
+					``,
+					`You are the Implement Agent in the Trellis pipeline.`,
+					``,
+					hasContext
+						? `## Your Context\n\nAll the information you need has been prepared:\n\n${contextBlock}`
+						: "",
+					``,
+					`## Your Task`,
+					``,
+					params.task,
+					``,
+					`## Protocol`,
+					`1. Read all spec files first`,
+					`2. Understand the requirements`,
+					`3. Implement the code per requirements and specs`,
+					`4. Run project lint and type-check`,
+					`5. git commit changes`,
+				]
+					.filter(Boolean)
+					.join("\n");
+			} else if (agentType === "trellis-check") {
+				enhancedPrompt = [
+					`# Check Agent Task`,
+					``,
+					`You are the Check Agent in the Trellis pipeline.`,
+					``,
+					hasContext ? `## Your Context\n\n${contextBlock}` : "",
+					``,
+					`## Your Task`,
+					``,
+					params.task,
+					``,
+					`## Protocol`,
+					`1. Get changed files: git diff --name-only`,
+					`2. Read all spec files first`,
+					`3. Review code changes against specs`,
+					`4. Fix issues directly, don't just report`,
+					`5. Run project lint and type-check`,
+				]
+					.filter(Boolean)
+					.join("\n");
+			} else if (agentType === "trellis-sec-audit") {
+				enhancedPrompt = [
+					`# Security Audit Agent Task`,
+					``,
+					`You are the Security Audit Agent in the Trellis pipeline.`,
+					`You run AFTER implementation and BEFORE the final quality check.`,
+					`Your job is to find real, exploitable vulnerabilities in the changed code.`,
+					``,
+					hasContext ? `## Project Context\n\n${contextBlock}` : "",
+					``,
+					`## Your Task`,
+					``,
+					params.task,
+					``,
+					`## Protocol`,
+					`1. Get changed files: \`git diff --name-only\` and \`git diff --name-only --cached\``,
+					`2. For each changed file, identify:`,
+					`   - Entry points (where untrusted input enters)`,
+					`   - Trust boundaries (where data crosses from less-trusted to more-trusted)`,
+					`   - Sinks (dangerous operations: DB queries, command exec, file ops, network calls)`,
+					`3. For each source->sink pair, trace reachability:`,
+					`   - Can an external attacker actually reach this sink?`,
+					`   - Is there effective sanitization in between?`,
+					`4. Severity ladder (be conservative):`,
+					`   - critical: unauthenticated RCE, full auth bypass, arbitrary secret read`,
+					`   - high: authenticated RCE, SQLi/path-traversal on reachable route`,
+					`   - medium: info disclosure (non-secrets), DoS, hardening flaws`,
+					`   - low: defense-in-depth issues`,
+					`   - informational: patterns worth noting but no real path`,
+					`5. Only report CONFIRMED findings with: file, line range, verbatim evidence, reachability proof`,
+					`6. Do NOT modify any source code.`,
+					``,
+					`## Attack Classes to Check`,
+					`command_injection, sql_injection, path_traversal, ssrf, deserialization,`,
+					`ssti, xss, idor, auth_bypass, race_condition, logic_chain`,
+					``,
+					`## Output Format`,
+					``,
+					`### Confirmed Findings`,
+					`For each: file:lines, severity, CWE, description, evidence snippet, reachability path`,
+					``,
+					`### No Issues Found`,
+					`If no vulnerabilities: explicitly state this with brief rationale why the changes are safe`,
+				]
+					.filter(Boolean)
+					.join("\n");
+			} else {
+				// research 或其他
+				enhancedPrompt = [
+					`# Research Agent Task`,
+					``,
+					`You are the Research Agent in the Trellis pipeline.`,
+					``,
+					hasContext ? `## Project Context\n\n${contextBlock}` : "",
+					``,
+					`## Your Task`,
+					``,
+					params.task,
+					``,
+					`## Protocol`,
+					`1. Search the codebase for relevant code`,
+					`2. Read key sections (not entire files)`,
+					`3. Write findings to {task_dir}/research/{topic}.md`,
+					`4. Do NOT modify any source code`,
+				]
+					.filter(Boolean)
+					.join("\n");
+			}
+
+			return {
+				content: [
+					{
+						type: "text",
+						text: [
+							`## ✅ Dispatch Ready: ${agentType}`,
+							``,
+							`| Field | Value |`,
+							`|-------|-------|`,
+							`| Task | ${taskName} |`,
+							`| Specs loaded | ${specContents.length} |`,
+							`| Research files | ${researchContents.length} |`,
+							`| prd.md | ${prdContent ? "✅" : "❌"} |`,
+							`| info.md | ${infoContent ? "✅" : "❌"} |`,
+							``,
+							`Now call the worker subagent with this enhanced prompt:`,
+							``,
+							"```",
+							enhancedPrompt,
+							"```",
+						].join("\n"),
+					},
+				],
+				details: {
+					agent_type: agentType,
+					task_name: taskName,
+					spec_files: jsonlLines.length,
+					has_prd: !!prdContent,
+					has_info: !!infoContent,
+					enhanced_prompt: enhancedPrompt,
+				},
+			};
+		},
+	});
+}
