@@ -45,6 +45,7 @@ import {
 	collectEntriesForBranchSummary,
 	compact,
 	estimateContextTokens,
+	estimateTokens,
 	generateBranchSummary,
 	prepareCompaction,
 	shouldCompact,
@@ -1823,19 +1824,36 @@ export class AgentSession {
 		if (assistantMessage.stopReason === "error") {
 			const messages = this.agent.state.messages;
 			const estimate = estimateContextTokens(messages);
-			if (estimate.lastUsageIndex === null) return false; // No usage data at all
-			// Verify the usage source is post-compaction. Kept pre-compaction messages
-			// have stale usage reflecting the old (larger) context and would falsely
-			// trigger compaction right after one just finished.
-			const usageMsg = messages[estimate.lastUsageIndex];
-			if (
-				compactionEntry &&
-				usageMsg.role === "assistant" &&
-				(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
-			) {
-				return false;
+			if (estimate.lastUsageIndex === null) {
+				// No usage data at all - estimate from scratch rather than giving up.
+				// This handles the case where every assistant response since startup
+				// has been an error, but context may still have grown large.
+				let estimated = 0;
+				for (const message of messages) {
+					estimated += estimateTokens(message);
+				}
+				contextTokens = estimated;
+			} else {
+				// Verify the usage source is post-compaction. Kept pre-compaction messages
+				// have stale usage reflecting the old (larger) context and would falsely
+				// trigger compaction right after one just finished.
+				const usageMsg = messages[estimate.lastUsageIndex];
+				if (
+					compactionEntry &&
+					usageMsg.role === "assistant" &&
+					(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
+				) {
+					// Usage is stale. For error messages, fall back to full estimation
+					// rather than skipping - the error may indicate actual overflow.
+					let estimated = 0;
+					for (const message of messages) {
+						estimated += estimateTokens(message);
+					}
+					contextTokens = estimated;
+				} else {
+					contextTokens = estimate.tokens;
+				}
 			}
-			contextTokens = estimate.tokens;
 		} else {
 			contextTokens = calculateContextTokens(assistantMessage.usage);
 		}
