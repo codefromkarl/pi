@@ -65,6 +65,7 @@ import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.
 import { SessionManager } from "./core/session-manager.js";
 import { SettingsManager } from "./core/settings-manager.js";
 import { printTimings, resetTimings, time } from "./core/timings.js";
+// import observationalMemoryExtension from "./extensions/observational-memory/index.js";
 import { runMigrations, showDeprecationWarnings } from "./migrations.js";
 import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli.js";
 import { isLocalPath } from "./utils/paths.js";
@@ -591,7 +592,7 @@ export async function main(args: string[], options?: MainOptions) {
 				noContextFiles: parsed.noContextFiles,
 				systemPrompt: parsed.systemPrompt,
 				appendSystemPrompt: parsed.appendSystemPrompt,
-				extensionFactories: options?.extensionFactories,
+				extensionFactories: [...(options?.extensionFactories ?? [])], // observationalMemoryExtension],
 			},
 		});
 		const { settingsManager, modelRegistry, resourceLoader } = services;

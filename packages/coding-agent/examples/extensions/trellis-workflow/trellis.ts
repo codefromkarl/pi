@@ -6,7 +6,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,38 +26,52 @@ interface Detector {
 	skills: string[];
 }
 
-// ---- Skills loaded in EVERY project (全局通用) ----
-const ALWAYS_SKILLS = [
-	"grill-me",
-	"trellis-before-dev",
-	"trellis-check",
-	"trellis-break-loop",
-	"trellis-update-spec",
-	"trellis-brainstorm",
-	"trellis-meta",
-	"gitnexus",
-	"gitnexus-cli",
-	"gitnexus-debugging",
-	"gitnexus-exploring",
-	"gitnexus-guide",
-	"gitnexus-impact-analysis",
-	"gitnexus-refactoring",
-	"codex-autoresearch",
-];
-
 // ---- Skills from .agents/skills/ (非 Claude skills store, pi auto-discovers) ----
 const AGENTS_SKILLS_BASE = join(homedir(), ".agents", "skills");
 
-// ---- Skills only loaded when project markers match (项目专项) ----
-const DETECTORS: Detector[] = [
-	{
-		marker: join("godot", "project.godot"),
-		skills: ["godot-dev", "godot-runtime-flow-auditor", "godot-ui-responsive-audit", "html-to-godot-ui-migration"],
-	},
-	{ marker: "pubspec.yaml", skills: ["flutter-game-dev"] },
-	{ marker: "Cargo.toml", skills: ["rtk-tdd", "tdd-rust"] },
-	{ marker: ".git", skills: ["rtk-triage"] },
-];
+interface TrellisSkillConfig {
+	alwaysSkills: string[];
+	detectors: Detector[];
+}
+
+function loadSkillConfig(): TrellisSkillConfig {
+	const configPath = join(homedir(), ".pi", "agent", "trellis-config.json");
+	if (existsSync(configPath)) {
+		try {
+			return JSON.parse(readFileSync(configPath, "utf-8"));
+		} catch {
+			console.warn("Failed to load trellis-config.json, using defaults");
+		}
+	}
+	return {
+		alwaysSkills: [
+			"grill-me",
+			"trellis-before-dev",
+			"trellis-check",
+			"trellis-break-loop",
+			"trellis-update-spec",
+			"trellis-brainstorm",
+			"trellis-meta",
+			"codex-autoresearch",
+		],
+		detectors: [
+			{
+				marker: join("godot", "project.godot"),
+				skills: [
+					"godot-dev",
+					"godot-runtime-flow-auditor",
+					"godot-ui-responsive-audit",
+					"html-to-godot-ui-migration",
+				],
+			},
+			{ marker: "pubspec.yaml", skills: ["flutter-game-dev"] },
+			{ marker: "Cargo.toml", skills: ["rtk-tdd", "tdd-rust"] },
+			{ marker: ".git", skills: ["rtk-triage"] },
+		],
+	};
+}
+
+const SKILL_CONFIG = loadSkillConfig();
 
 // =============================================================================
 // Lifecycle Hooks Support
@@ -165,8 +179,10 @@ interface SessionRuntime {
 	projectRoot: string;
 }
 
-function getContextKey(): string {
-	return process.env.TRELLIS_CONTEXT_ID || randomUUID();
+function getContextKey(cwd: string): string {
+	if (process.env.TRELLIS_CONTEXT_ID) return process.env.TRELLIS_CONTEXT_ID;
+	const root = findProjectRoot(cwd) || cwd;
+	return createHash("sha256").update(root).digest("hex").slice(0, 16);
 }
 
 function ensureRuntimeDirs(projectRoot: string): void {
@@ -222,8 +238,8 @@ function setActiveTaskInRuntime(projectRoot: string, contextKey: string, taskPat
 	saveSessionRuntime(projectRoot, runtime);
 }
 
-// Initialize context key for this session
-const sessionContextKey = getContextKey();
+// Initialize context key for this session (will be updated on session_start)
+let sessionContextKey = getContextKey(process.cwd());
 
 // =============================================================================
 // Helpers
@@ -241,20 +257,244 @@ function findProjectRoot(cwd: string): string | null {
 	return null;
 }
 
+function resolveTaskDir(args: string | undefined, cwd: string, root: string): { absTaskDir: string; error?: string } {
+	let taskDir = args?.trim();
+	if (!taskDir) {
+		const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
+			cwd: root,
+			encoding: "utf-8",
+			timeout: 5000,
+		});
+		if (proc.status === 0 && proc.stdout?.trim()) {
+			const match = proc.stdout.trim().match(/tasks\/[^\s]+/);
+			if (match) taskDir = join(root, ".trellis", match[0]);
+		}
+		if (!taskDir) {
+			return { absTaskDir: "", error: "No active task found. Create one first, or provide task_dir." };
+		}
+	}
+	const absTaskDir = taskDir.startsWith("/") ? taskDir : join(cwd, taskDir);
+	return { absTaskDir };
+}
+
+interface TaskContext {
+	specContents: string[];
+	prdContent: string | null;
+	infoContent: string | null;
+	researchContents: string[];
+	jsonlLines: string[];
+}
+
+function readJsonlLines(filePath: string): string[] {
+	if (!existsSync(filePath)) return [];
+	try {
+		const raw = readFileSync(filePath, "utf-8");
+		return raw.split("\n").filter((l) => l.trim() && !l.includes("_example"));
+	} catch {
+		return [];
+	}
+}
+
+function readTaskSpecs(jsonlPath: string, root: string): { specContents: string[]; jsonlLines: string[] } {
+	const jsonlLines = readJsonlLines(jsonlPath);
+	const specContents: string[] = [];
+	for (const line of jsonlLines) {
+		try {
+			const entry = JSON.parse(line);
+			const filePath = entry.file;
+			if (!filePath) continue;
+			const fullPath = filePath.startsWith("/") ? filePath : join(root, filePath);
+			if (existsSync(fullPath)) {
+				const content = readFileSync(fullPath, "utf-8");
+				const MAX_SPEC_TOKENS = 8000;
+				const truncated =
+					content.length > MAX_SPEC_TOKENS ? `${content.slice(0, MAX_SPEC_TOKENS)}\n... (truncated)` : content;
+				specContents.push(`=== ${filePath} ===\n${truncated}`);
+			}
+		} catch {}
+	}
+	return { specContents, jsonlLines };
+}
+
+function readPrdInfoResearch(absTaskDir: string): Omit<TaskContext, "specContents" | "jsonlLines"> {
+	const prdPath = join(absTaskDir, "prd.md");
+	const prdContent = existsSync(prdPath) ? readFileSync(prdPath, "utf-8") : null;
+
+	const infoPath = join(absTaskDir, "info.md");
+	const infoContent = existsSync(infoPath) ? readFileSync(infoPath, "utf-8") : null;
+
+	const researchDir = join(absTaskDir, "research");
+	const researchContents: string[] = [];
+	if (existsSync(researchDir)) {
+		try {
+			const files = readdirSync(researchDir)
+				.filter((f) => f.endsWith(".md"))
+				.sort();
+			for (const f of files) {
+				const content = readFileSync(join(researchDir, f), "utf-8");
+				researchContents.push(`=== research/${f} ===\n${content}`);
+			}
+		} catch {}
+	}
+
+	return { prdContent, infoContent, researchContents };
+}
+
+function gatherTaskContext(absTaskDir: string, root: string, jsonlPath: string): TaskContext {
+	const { specContents, jsonlLines } = readTaskSpecs(jsonlPath, root);
+	const { prdContent, infoContent, researchContents } = readPrdInfoResearch(absTaskDir);
+	return { specContents, prdContent, infoContent, researchContents, jsonlLines };
+}
+
+function buildAgentPrompt(
+	agentType: string,
+	task: string,
+	absTaskDir: string,
+	context: TaskContext,
+	changedFiles?: string,
+): string {
+	const contextParts: string[] = [];
+	if (context.specContents.length > 0) contextParts.push(...context.specContents);
+	if (context.prdContent)
+		contextParts.push(`=== ${absTaskDir.split("/").pop()}/prd.md (Requirements) ===\n${context.prdContent}`);
+	if (context.infoContent)
+		contextParts.push(`=== ${absTaskDir.split("/").pop()}/info.md (Technical Design) ===\n${context.infoContent}`);
+	if (context.researchContents.length > 0) contextParts.push(...context.researchContents);
+
+	const contextBlock = contextParts.join("\n\n");
+	const hasContext = contextBlock.trim().length > 0;
+
+	if (agentType === "trellis-implement") {
+		return [
+			`# Implement Agent Task`,
+			``,
+			`You are the Implement Agent in the Trellis pipeline.`,
+			``,
+			hasContext ? `## Your Context\n\nAll the information you need has been prepared:\n\n${contextBlock}` : "",
+			``,
+			`## Your Task`,
+			``,
+			task,
+			``,
+			`## Protocol`,
+			`1. Read all spec files first`,
+			`2. Understand the requirements`,
+			`3. Implement the code per requirements and specs`,
+			`4. Run project lint and type-check`,
+			`5. git commit changes`,
+		]
+			.filter(Boolean)
+			.join("\n");
+	}
+
+	if (agentType === "trellis-check") {
+		const changedSection = changedFiles ? `## Changed Files\n${changedFiles}\n` : "";
+		return [
+			`# Check Agent Task`,
+			``,
+			`You are the Check Agent in the Trellis pipeline.`,
+			``,
+			hasContext ? `## Your Context\n\n${contextBlock}` : "",
+			``,
+			changedSection,
+			`## Your Task`,
+			``,
+			task,
+			``,
+			`## Protocol`,
+			`1. Get changed files: git diff --name-only`,
+			`2. Read all spec files first`,
+			`3. Review code changes against specs`,
+			`4. Fix issues directly, don't just report`,
+			`5. Run project lint and type-check`,
+		]
+			.filter(Boolean)
+			.join("\n");
+	}
+
+	if (agentType === "trellis-sec-audit") {
+		return [
+			`# Security Audit Agent Task`,
+			``,
+			`You are the Security Audit Agent in the Trellis pipeline.`,
+			`You run AFTER implementation and BEFORE the final quality check.`,
+			`Your job is to find real, exploitable vulnerabilities in the changed code.`,
+			``,
+			hasContext ? `## Project Context\n\n${contextBlock}` : "",
+			``,
+			`## Your Task`,
+			``,
+			task,
+			``,
+			`## Protocol`,
+			`1. Get changed files: \`git diff --name-only\` and \`git diff --name-only --cached\``,
+			`2. For each changed file, identify:`,
+			`   - Entry points (where untrusted input enters)`,
+			`   - Trust boundaries (where data crosses from less-trusted to more-trusted)`,
+			`   - Sinks (dangerous operations: DB queries, command exec, file ops, network calls)`,
+			`3. For each source->sink pair, trace reachability:`,
+			`   - Can an external attacker actually reach this sink?`,
+			`   - Is there effective sanitization in between?`,
+			`4. Severity ladder (be conservative):`,
+			`   - critical: unauthenticated RCE, full auth bypass, arbitrary secret read`,
+			`   - high: authenticated RCE, SQLi/path-traversal on reachable route`,
+			`   - medium: info disclosure (non-secrets), DoS, hardening flaws`,
+			`   - low: defense-in-depth issues`,
+			`   - informational: patterns worth noting but no real path`,
+			`5. Only report CONFIRMED findings with: file, line range, verbatim evidence, reachability proof`,
+			`6. Do NOT modify any source code.`,
+			``,
+			`## Attack Classes to Check`,
+			`command_injection, sql_injection, path_traversal, ssrf, deserialization,`,
+			`ssti, xss, idor, auth_bypass, race_condition, logic_chain`,
+			``,
+			`## Output Format`,
+			``,
+			`### Confirmed Findings`,
+			`For each: file:lines, severity, CWE, description, evidence snippet, reachability path`,
+			``,
+			`### No Issues Found`,
+			`If no vulnerabilities: explicitly state this with brief rationale why the changes are safe`,
+		]
+			.filter(Boolean)
+			.join("\n");
+	}
+
+	return [
+		`# Research Agent Task`,
+		``,
+		`You are the Research Agent in the Trellis pipeline.`,
+		``,
+		hasContext ? `## Project Context\n\n${contextBlock}` : "",
+		``,
+		`## Your Task`,
+		``,
+		task,
+		``,
+		`## Protocol`,
+		`1. Search the codebase for relevant code`,
+		`2. Read key sections (not entire files)`,
+		`3. Write findings to {task_dir}/research/{topic}.md`,
+		`4. Do NOT modify any source code`,
+	]
+		.filter(Boolean)
+		.join("\n");
+}
+
 function getRelevantSkillNames(cwd: string): string[] {
 	if (!existsSync(STORE_BASE)) return [];
 
 	const names = new Set<string>();
 
 	// Always-on skills: load for EVERY project
-	for (const s of ALWAYS_SKILLS) {
+	for (const s of SKILL_CONFIG.alwaysSkills) {
 		names.add(s);
 	}
 
 	// Project-specific skills: check markers
 	const root = findProjectRoot(cwd);
 	if (root) {
-		for (const d of DETECTORS) {
+		for (const d of SKILL_CONFIG.detectors) {
 			if (!existsSync(join(root, d.marker))) continue;
 			for (const s of d.skills) {
 				names.add(s);
@@ -617,6 +857,9 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 
 		ensureRuntimeDirs(root);
 
+		// Update context key based on current project for stable cross-session identity
+		sessionContextKey = getContextKey(ctx.cwd);
+
 		// Load or create session runtime
 		let runtime = loadSessionRuntime(root, sessionContextKey);
 		if (!runtime) {
@@ -727,28 +970,6 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 	// 读取 implement.jsonl / check.jsonl → 注入 spec 上下文 → dispatch sub-agent
 	// =========================================================================
 
-	function readJsonlLines(filePath: string): string[] {
-		if (!existsSync(filePath)) return [];
-		try {
-			const raw = readFileSync(filePath, "utf-8");
-			return raw.split("\n").filter((l) => l.trim() && !l.includes("_example"));
-		} catch {
-			return [];
-		}
-	}
-
-	function buildSpecContext(jsonlLines: string[], _cwd: string): string {
-		const specs: string[] = [];
-		for (const line of jsonlLines) {
-			try {
-				const entry = JSON.parse(line);
-				if (entry.file) specs.push(entry.file);
-			} catch {}
-		}
-		if (specs.length === 0) return "(none specified)";
-		return specs.map((s) => `  - ${s}`).join("\n");
-	}
-
 	pi.registerCommand("trellis:implement", {
 		description: "Dispatch trellis-implement sub-agent: /trellis:implement <task-dir>",
 		handler: async (args, ctx) => {
@@ -758,90 +979,34 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
-			let taskDir = args?.trim();
-			if (!taskDir) {
-				// 尝试从当前活跃 task 获取
-				const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
-					cwd: root,
-					encoding: "utf-8",
-					timeout: 5000,
-				});
-				if (proc.status === 0 && proc.stdout?.trim()) {
-					// 输出格式: "tasks/MM-DD-name from task.py current"
-					const match = proc.stdout.trim().match(/tasks\/[^\s]+/);
-					if (match) taskDir = join(root, ".trellis", match[0]);
-				}
-				if (!taskDir) {
-					ctx.ui.notify("Usage: /trellis:implement <task-dir> (or with an active task)", "warning");
-					return;
-				}
+			const { absTaskDir, error } = resolveTaskDir(args, ctx.cwd, root);
+			if (error) {
+				ctx.ui.notify("Usage: /trellis:implement <task-dir> (or with an active task)", "warning");
+				return;
 			}
 
-			// 确保是绝对路径
-			const absTaskDir = taskDir.startsWith("/") ? taskDir : join(ctx.cwd, taskDir);
-
-			// 读取 prd.md
 			const prdPath = join(absTaskDir, "prd.md");
 			if (!existsSync(prdPath)) {
 				ctx.ui.notify(`prd.md not found at ${prdPath}`, "error");
 				return;
 			}
-			const prd = readFileSync(prdPath, "utf-8");
 
-			// 读取 implement.jsonl
-			const jsonlPath = join(absTaskDir, "implement.jsonl");
-			const jsonlLines = readJsonlLines(jsonlPath);
-			const specContext = buildSpecContext(jsonlLines, root);
-
-			// 读取 research 文件
-			const researchDir = join(absTaskDir, "research");
-			let researchRefs = "";
-			if (existsSync(researchDir)) {
-				try {
-					const files = readdirSync(researchDir).filter((f) => f.endsWith(".md"));
-					if (files.length > 0) {
-						researchRefs = `Research files:\n${files.map((f) => `  research/${f}`).join("\n")}`;
-					}
-				} catch {}
-			}
-
-			// 构建 agent prompt
-			const agentPrompt = [
-				`Implement the following task using the trellis-implement sub-agent.`,
-				``,
-				`## Task Directory`,
-				`${absTaskDir}`,
-				``,
-				`## Spec Files to Consult`,
-				`${specContext}`,
-				``,
-				researchRefs,
-				``,
-				`## Requirements (prd.md)`,
-				`${prd}`,
-				``,
-				`## Protocol`,
-				`1. Read all spec files first`,
-				`2. Read prd.md requirements`,
-				`3. Implement code per requirements`,
-				`4. Run project lint and type-check`,
-				`5. git commit changes`,
-				``,
-				`## Output`,
-				`Return structured: Completed summary + Files changed + Notes`,
-			]
-				.filter(Boolean)
-				.join("\n");
+			const context = gatherTaskContext(absTaskDir, root, join(absTaskDir, "implement.jsonl"));
+			const agentPrompt = buildAgentPrompt(
+				"trellis-implement",
+				"Implement the following task.",
+				absTaskDir,
+				context,
+			);
 
 			ctx.ui.notify(
 				`🚀 Dispatching trellis-implement sub-agent\n` +
 					`  Task: ${absTaskDir.split("/").pop()}\n` +
-					`  Specs: ${jsonlLines.length} files\n` +
+					`  Specs: ${context.jsonlLines.length} files\n` +
 					`  Use worker agent with prompt below`,
 				"info",
 			);
 
-			// 通过 pi.sendUserMessage 通知 LLM
 			pi.sendUserMessage(agentPrompt, { deliverAs: "followUp" });
 		},
 	});
@@ -855,59 +1020,29 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
-			let taskDir = args?.trim();
-			if (!taskDir) {
-				const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
-					cwd: root,
-					encoding: "utf-8",
-					timeout: 5000,
-				});
-				if (proc.status === 0 && proc.stdout?.trim()) {
-					const match = proc.stdout.trim().match(/tasks\/[^\s]+/);
-					if (match) taskDir = join(root, ".trellis", match[0]);
-				}
-				if (!taskDir) {
-					ctx.ui.notify("Usage: /trellis:check <task-dir> (or with an active task)", "warning");
-					return;
-				}
+			const { absTaskDir, error } = resolveTaskDir(args, ctx.cwd, root);
+			if (error) {
+				ctx.ui.notify("Usage: /trellis:check <task-dir> (or with an active task)", "warning");
+				return;
 			}
 
-			const absTaskDir = taskDir.startsWith("/") ? taskDir : join(ctx.cwd, taskDir);
+			const context = gatherTaskContext(absTaskDir, root, join(absTaskDir, "check.jsonl"));
 
-			// 读取 check.jsonl
-			const jsonlPath = join(absTaskDir, "check.jsonl");
-			const jsonlLines = readJsonlLines(jsonlPath);
-			const specContext = buildSpecContext(jsonlLines, root);
-
-			// 获取 git diff
 			const git = spawnSync("git", ["diff", "--name-only"], { cwd: root, encoding: "utf-8" });
 			const changedFiles = (git.stdout ?? "").trim();
 
-			const agentPrompt = [
-				`Quality-check the following task using the trellis-check sub-agent.`,
-				``,
-				`## Task Directory`,
-				`${absTaskDir}`,
-				``,
-				`## Spec Files to Consult`,
-				`${specContext}`,
-				``,
-				changedFiles ? `## Changed Files\n${changedFiles}` : "",
-				``,
-				`## Protocol`,
-				`1. Read all spec files first`,
-				`2. Review code changes against specs`,
-				`3. Fix any issues directly`,
-				`4. Run project lint and type-check`,
-				`5. Report findings`,
-			]
-				.filter(Boolean)
-				.join("\n");
+			const agentPrompt = buildAgentPrompt(
+				"trellis-check",
+				"Quality-check the following task.",
+				absTaskDir,
+				context,
+				changedFiles,
+			);
 
 			ctx.ui.notify(
 				`🔍 Dispatching trellis-check sub-agent\n` +
 					`  Task: ${absTaskDir.split("/").pop()}\n` +
-					`  Specs: ${jsonlLines.length} files\n` +
+					`  Specs: ${context.jsonlLines.length} files\n` +
 					`  Changes: ${changedFiles.split("\n").length} files`,
 				"info",
 			);
@@ -917,7 +1052,7 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("trellis:research", {
-		description: "Dispatch trellis-research sub-agent: /trellis:research <topic>",
+		description: "Dispatch trellis-research sub-agent: /trellis:research <topic> [task-dir]",
 		handler: async (args, ctx) => {
 			const root = findProjectRoot(ctx.cwd);
 			if (!root) {
@@ -934,46 +1069,20 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 			const topic = parts[0];
 			const explicitTaskDir = parts.slice(1).join(" ");
 
-			let taskDir = explicitTaskDir;
-			if (!taskDir) {
-				const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
-					cwd: root,
-					encoding: "utf-8",
-					timeout: 5000,
-				});
-				if (proc.status === 0 && proc.stdout?.trim()) {
-					const match = proc.stdout.trim().match(/tasks\/[^\s]+/);
-					if (match) taskDir = join(root, ".trellis", match[0]);
-				}
-			}
+			const { absTaskDir, error } = resolveTaskDir(explicitTaskDir || undefined, ctx.cwd, root);
+			const targetDir = error ? root : absTaskDir;
 
-			const absTaskDir = taskDir?.startsWith("/") ? taskDir : taskDir ? join(ctx.cwd, taskDir) : root;
-
-			const _agentPrompt = [
-				`Research the following topic using the trellis-research sub-agent.`,
-				``,
-				`## Topic`,
-				`${topic}`,
-				``,
-				`## Task Directory`,
-				`${absTaskDir}`,
-				``,
-				`## Protocol`,
-				`1. Search the codebase for relevant code`,
-				`2. Read key sections`,
-				`3. Write findings to {TASK_DIR}/research/{topic}.md`,
-				`4. Be fast — use Haiku's speed`,
-				``,
-				`## Output`,
-				`Structured research document with findings, key files, and recommendations.`,
-			].join("\n");
+			const context = gatherTaskContext(targetDir, root, join(targetDir, "implement.jsonl"));
+			const agentPrompt = buildAgentPrompt("trellis-research", `Research topic: ${topic}`, targetDir, context);
 
 			ctx.ui.notify(
 				`🔬 Dispatching trellis-research sub-agent\n` +
 					`  Topic: ${topic}\n` +
-					`  Task: ${absTaskDir.split("/").pop()}`,
+					`  Task: ${targetDir.split("/").pop()}`,
 				"info",
 			);
+
+			pi.sendUserMessage(agentPrompt, { deliverAs: "followUp" });
 		},
 	});
 
@@ -1020,204 +1129,19 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 				};
 			}
 
-			// 1. 定位 task 目录
-			let taskDir = params.task_dir;
-			if (!taskDir) {
-				const proc = spawnSync("python3", [join(root, ".trellis", "scripts", "task.py"), "current", "--source"], {
-					cwd: root,
-					encoding: "utf-8",
-					timeout: 5000,
-				});
-				if (proc.status === 0 && proc.stdout?.trim()) {
-					const match = proc.stdout.trim().match(/tasks\/[^\s]+/);
-					if (match) taskDir = join(root, ".trellis", match[0]);
-				}
-				if (!taskDir) {
-					return {
-						content: [{ type: "text", text: `No active task found. Create one first, or provide task_dir.` }],
-						details: { error: "no_active_task" },
-					};
-				}
+			const { absTaskDir, error } = resolveTaskDir(params.task_dir, ctx.cwd, root);
+			if (error) {
+				return {
+					content: [{ type: "text", text: error }],
+					details: { error: "no_active_task" },
+				};
 			}
 
-			const absTaskDir = taskDir.startsWith("/") ? taskDir : join(ctx.cwd, taskDir);
 			const agentType = params.agent_type;
 			const taskName = absTaskDir.split("/").pop() || "unknown";
-
-			// 2. 读取 JSONL（implement.jsonl 或 check.jsonl）
 			const jsonlPath = join(absTaskDir, `${agentType === "trellis-check" ? "check" : "implement"}.jsonl`);
-			const jsonlLines = readJsonlLines(jsonlPath);
-
-			// 3. 读取 spec 文件内容
-			const specContents: string[] = [];
-			for (const line of jsonlLines) {
-				try {
-					const entry = JSON.parse(line);
-					const filePath = entry.file;
-					if (!filePath) continue;
-
-					const fullPath = filePath.startsWith("/") ? filePath : join(root, filePath);
-					if (existsSync(fullPath)) {
-						const content = readFileSync(fullPath, "utf-8");
-						// 限制单个 spec 文件长度，防止 token 爆炸
-						const MAX_SPEC_TOKENS = 8000;
-						const truncated =
-							content.length > MAX_SPEC_TOKENS
-								? `${content.slice(0, MAX_SPEC_TOKENS)}\n... (truncated)`
-								: content;
-						specContents.push(`=== ${filePath} ===\n${truncated}`);
-					}
-				} catch {}
-			}
-
-			// 4. 读取 prd.md
-			const prdPath = join(absTaskDir, "prd.md");
-			const prdContent = existsSync(prdPath) ? readFileSync(prdPath, "utf-8") : null;
-
-			// 5. 读取 info.md
-			const infoPath = join(absTaskDir, "info.md");
-			const infoContent = existsSync(infoPath) ? readFileSync(infoPath, "utf-8") : null;
-
-			// 6. 读取 research 文件
-			const researchDir = join(absTaskDir, "research");
-			const researchContents: string[] = [];
-			if (existsSync(researchDir)) {
-				try {
-					const files = readdirSync(researchDir)
-						.filter((f) => f.endsWith(".md"))
-						.sort();
-					for (const f of files) {
-						const content = readFileSync(join(researchDir, f), "utf-8");
-						researchContents.push(`=== research/${f} ===\n${content}`);
-					}
-				} catch {}
-			}
-
-			// 7. 构建增强 prompt（等价于 inject-subagent-context.py 的输出）
-			const contextParts: string[] = [];
-			if (specContents.length > 0) contextParts.push(...specContents);
-			if (prdContent)
-				contextParts.push(`=== ${absTaskDir.split("/").pop()}/prd.md (Requirements) ===\n${prdContent}`);
-			if (infoContent)
-				contextParts.push(`=== ${absTaskDir.split("/").pop()}/info.md (Technical Design) ===\n${infoContent}`);
-			if (researchContents.length > 0) contextParts.push(...researchContents);
-
-			const contextBlock = contextParts.join("\n\n");
-			const hasContext = contextBlock.trim().length > 0;
-
-			let enhancedPrompt: string;
-			if (agentType === "trellis-implement") {
-				enhancedPrompt = [
-					`# Implement Agent Task`,
-					``,
-					`You are the Implement Agent in the Trellis pipeline.`,
-					``,
-					hasContext
-						? `## Your Context\n\nAll the information you need has been prepared:\n\n${contextBlock}`
-						: "",
-					``,
-					`## Your Task`,
-					``,
-					params.task,
-					``,
-					`## Protocol`,
-					`1. Read all spec files first`,
-					`2. Understand the requirements`,
-					`3. Implement the code per requirements and specs`,
-					`4. Run project lint and type-check`,
-					`5. git commit changes`,
-				]
-					.filter(Boolean)
-					.join("\n");
-			} else if (agentType === "trellis-check") {
-				enhancedPrompt = [
-					`# Check Agent Task`,
-					``,
-					`You are the Check Agent in the Trellis pipeline.`,
-					``,
-					hasContext ? `## Your Context\n\n${contextBlock}` : "",
-					``,
-					`## Your Task`,
-					``,
-					params.task,
-					``,
-					`## Protocol`,
-					`1. Get changed files: git diff --name-only`,
-					`2. Read all spec files first`,
-					`3. Review code changes against specs`,
-					`4. Fix issues directly, don't just report`,
-					`5. Run project lint and type-check`,
-				]
-					.filter(Boolean)
-					.join("\n");
-			} else if (agentType === "trellis-sec-audit") {
-				enhancedPrompt = [
-					`# Security Audit Agent Task`,
-					``,
-					`You are the Security Audit Agent in the Trellis pipeline.`,
-					`You run AFTER implementation and BEFORE the final quality check.`,
-					`Your job is to find real, exploitable vulnerabilities in the changed code.`,
-					``,
-					hasContext ? `## Project Context\n\n${contextBlock}` : "",
-					``,
-					`## Your Task`,
-					``,
-					params.task,
-					``,
-					`## Protocol`,
-					`1. Get changed files: \`git diff --name-only\` and \`git diff --name-only --cached\``,
-					`2. For each changed file, identify:`,
-					`   - Entry points (where untrusted input enters)`,
-					`   - Trust boundaries (where data crosses from less-trusted to more-trusted)`,
-					`   - Sinks (dangerous operations: DB queries, command exec, file ops, network calls)`,
-					`3. For each source->sink pair, trace reachability:`,
-					`   - Can an external attacker actually reach this sink?`,
-					`   - Is there effective sanitization in between?`,
-					`4. Severity ladder (be conservative):`,
-					`   - critical: unauthenticated RCE, full auth bypass, arbitrary secret read`,
-					`   - high: authenticated RCE, SQLi/path-traversal on reachable route`,
-					`   - medium: info disclosure (non-secrets), DoS, hardening flaws`,
-					`   - low: defense-in-depth issues`,
-					`   - informational: patterns worth noting but no real path`,
-					`5. Only report CONFIRMED findings with: file, line range, verbatim evidence, reachability proof`,
-					`6. Do NOT modify any source code.`,
-					``,
-					`## Attack Classes to Check`,
-					`command_injection, sql_injection, path_traversal, ssrf, deserialization,`,
-					`ssti, xss, idor, auth_bypass, race_condition, logic_chain`,
-					``,
-					`## Output Format`,
-					``,
-					`### Confirmed Findings`,
-					`For each: file:lines, severity, CWE, description, evidence snippet, reachability path`,
-					``,
-					`### No Issues Found`,
-					`If no vulnerabilities: explicitly state this with brief rationale why the changes are safe`,
-				]
-					.filter(Boolean)
-					.join("\n");
-			} else {
-				// research 或其他
-				enhancedPrompt = [
-					`# Research Agent Task`,
-					``,
-					`You are the Research Agent in the Trellis pipeline.`,
-					``,
-					hasContext ? `## Project Context\n\n${contextBlock}` : "",
-					``,
-					`## Your Task`,
-					``,
-					params.task,
-					``,
-					`## Protocol`,
-					`1. Search the codebase for relevant code`,
-					`2. Read key sections (not entire files)`,
-					`3. Write findings to {task_dir}/research/{topic}.md`,
-					`4. Do NOT modify any source code`,
-				]
-					.filter(Boolean)
-					.join("\n");
-			}
+			const context = gatherTaskContext(absTaskDir, root, jsonlPath);
+			const enhancedPrompt = buildAgentPrompt(agentType, params.task, absTaskDir, context);
 
 			return {
 				content: [
@@ -1229,10 +1153,10 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 							`| Field | Value |`,
 							`|-------|-------|`,
 							`| Task | ${taskName} |`,
-							`| Specs loaded | ${specContents.length} |`,
-							`| Research files | ${researchContents.length} |`,
-							`| prd.md | ${prdContent ? "✅" : "❌"} |`,
-							`| info.md | ${infoContent ? "✅" : "❌"} |`,
+							`| Specs loaded | ${context.specContents.length} |`,
+							`| Research files | ${context.researchContents.length} |`,
+							`| prd.md | ${context.prdContent ? "✅" : "❌"} |`,
+							`| info.md | ${context.infoContent ? "✅" : "❌"} |`,
 							``,
 							`Now call the worker subagent with this enhanced prompt:`,
 							``,
@@ -1245,9 +1169,9 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 				details: {
 					agent_type: agentType,
 					task_name: taskName,
-					spec_files: jsonlLines.length,
-					has_prd: !!prdContent,
-					has_info: !!infoContent,
+					spec_files: context.jsonlLines.length,
+					has_prd: !!context.prdContent,
+					has_info: !!context.infoContent,
 					enhanced_prompt: enhancedPrompt,
 				},
 			};
