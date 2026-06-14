@@ -22,8 +22,7 @@ if (_argv.includes("--version") || _argv.includes("-v") || _argv.includes("-V"))
 // Normal path: dynamically import to allow the --version fast-path above to work.
 // ESM static imports are hoisted and executed regardless of runtime conditions,
 // so we must use dynamic import() here.
-const [{ default: undici }, { APP_NAME }, { configureHttpDispatcher }, { main }] = await Promise.all([
-	import("undici"),
+const [{ APP_NAME }, { configureHttpDispatcher }, { main }] = await Promise.all([
 	import("./config.ts"),
 	import("./core/http-dispatcher.ts"),
 	import("./main.ts"),

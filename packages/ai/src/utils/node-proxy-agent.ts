@@ -3,7 +3,7 @@ import * as https from "node:https";
 import * as net from "node:net";
 import type { Duplex } from "node:stream";
 import * as tls from "node:tls";
-import { getProxyForUrl } from "./proxy-env.js";
+import { getProxyForUrl } from "./proxy-env.ts";
 
 type ProxyResolver = (url: string) => string;
 type ConnectionCallback = (error: Error | null, socket: Duplex) => void;

@@ -8,50 +8,33 @@
 import { createInterface } from "node:readline";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import chalk from "chalk";
-<<<<<<< HEAD
+
 import { type Args, type Mode, parseArgs, printHelp } from "./cli/args.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
 import { buildInitialMessage } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
 import { ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.ts";
-=======
-import { type Args, type Mode, parseArgs, printHelp } from "./cli/args.js";
-import { processFileArguments } from "./cli/file-processor.js";
-import { buildInitialMessage } from "./cli/initial-message.js";
-import { listModels } from "./cli/list-models.js";
-import { ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.js";
-import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.js";
->>>>>>> 268ea0bb (perf: lazy-import heavy modules for faster startup)
+
 import {
 	type AgentSessionRuntimeDiagnostic,
 	createAgentSessionFromServices,
 	createAgentSessionServices,
-<<<<<<< HEAD
 } from "./core/agent-session-services.ts";
+
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage } from "./core/auth-storage.ts";
 import type { ExtensionFactory } from "./core/extensions/types.ts";
+import { configureHttpDispatcher } from "./core/http-dispatcher.ts";
 import type { ModelRegistry } from "./core/model-registry.ts";
 import { resolveCliModel, resolveModelScope, type ScopedModel } from "./core/model-resolver.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import type { CreateAgentSessionOptions } from "./core/sdk.ts";
-=======
-} from "./core/agent-session-services.js";
-import { formatNoModelsAvailableMessage } from "./core/auth-guidance.js";
-import { AuthStorage } from "./core/auth-storage.js";
-import type { ExtensionFactory } from "./core/extensions/types.js";
-import type { ModelRegistry } from "./core/model-registry.js";
-import { resolveCliModel, resolveModelScope, type ScopedModel } from "./core/model-resolver.js";
-import { restoreStdout, takeOverStdout } from "./core/output-guard.js";
-import type { CreateAgentSessionOptions } from "./core/sdk.js";
->>>>>>> 268ea0bb (perf: lazy-import heavy modules for faster startup)
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdIssue,
 	MissingSessionCwdError,
 	type SessionCwdIssue,
-<<<<<<< HEAD
 } from "./core/session-cwd.ts";
 import { SessionManager } from "./core/session-manager.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
@@ -60,17 +43,6 @@ import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
 import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
-=======
-} from "./core/session-cwd.js";
-import { SessionManager } from "./core/session-manager.js";
-import { SettingsManager } from "./core/settings-manager.js";
-import { printTimings, resetTimings, time } from "./core/timings.js";
-// import observationalMemoryExtension from "./extensions/observational-memory/index.js";
-import { runMigrations, showDeprecationWarnings } from "./migrations.js";
-import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli.js";
-import { isLocalPath } from "./utils/paths.js";
-import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.js";
->>>>>>> 268ea0bb (perf: lazy-import heavy modules for faster startup)
 
 /**
  * Read all content from piped stdin.
@@ -288,9 +260,9 @@ async function createSessionManager(
 	if (parsed.resume) {
 		// Lazy-load: only needed for --resume, pulls in pi-tui + highlight.js
 		const [{ initTheme }, { selectSession }, { stopThemeWatcher }] = await Promise.all([
-			import("./modes/interactive/theme/theme.js"),
-			import("./cli/session-picker.js"),
-			import("./modes/interactive/theme/theme.js"),
+			import("./modes/interactive/theme/theme.ts"),
+			import("./cli/session-picker.ts"),
+			import("./modes/interactive/theme/theme.ts"),
 		]);
 		initTheme(settingsManager.getTheme(), true);
 		try {
@@ -425,10 +397,10 @@ async function promptForMissingSessionCwd(
 		{ KeybindingsManager },
 		{ ExtensionSelectorComponent },
 	] = await Promise.all([
-		import("./modes/interactive/theme/theme.js"),
+		import("./modes/interactive/theme/theme.ts"),
 		import("@earendil-works/pi-tui"),
-		import("./core/keybindings.js"),
-		import("./modes/interactive/components/extension-selector.js"),
+		import("./core/keybindings.ts"),
+		import("./modes/interactive/components/extension-selector.ts"),
 	]);
 	initTheme(settingsManager.getTheme());
 	setKeybindings(KeybindingsManager.create());
@@ -508,7 +480,7 @@ export async function main(args: string[], options?: MainOptions) {
 
 	if (parsed.export) {
 		// Lazy-load: only needed for --export
-		const { exportFromFile } = await import("./core/export-html/index.js");
+		const { exportFromFile } = await import("./core/export-html/index.ts");
 		let result: string;
 		try {
 			const outputPath = parsed.messages.length > 0 ? parsed.messages[0] : undefined;
@@ -695,7 +667,7 @@ export async function main(args: string[], options?: MainOptions) {
 	);
 	time("prepareInitialMessage");
 	// Lazy-load theme (pulls in pi-tui + highlight.js) only when needed
-	const { initTheme: initThemeLazy } = await import("./modes/interactive/theme/theme.js");
+	const { initTheme: initThemeLazy } = await import("./modes/interactive/theme/theme.ts");
 	initThemeLazy(settingsManager.getTheme(), appMode === "interactive");
 	time("initTheme");
 
@@ -724,11 +696,11 @@ export async function main(args: string[], options?: MainOptions) {
 
 	if (appMode === "rpc") {
 		// Lazy-load mode modules only when entering a mode
-		const { runRpcMode } = await import("./modes/index.js");
+		const { runRpcMode } = await import("./modes/index.ts");
 		printTimings();
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
-		const { InteractiveMode } = await import("./modes/index.js");
+		const { InteractiveMode } = await import("./modes/index.ts");
 		const interactiveMode = new InteractiveMode(runtime, {
 			migratedProviders,
 			modelFallbackMessage,
@@ -742,7 +714,7 @@ export async function main(args: string[], options?: MainOptions) {
 			time("interactiveMode.init");
 			printTimings();
 			interactiveMode.stop();
-			const { stopThemeWatcher: stopThemeWatcherBench } = await import("./modes/interactive/theme/theme.js");
+			const { stopThemeWatcher: stopThemeWatcherBench } = await import("./modes/interactive/theme/theme.ts");
 			stopThemeWatcherBench();
 			if (process.stdout.writableLength > 0) {
 				await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
@@ -756,8 +728,8 @@ export async function main(args: string[], options?: MainOptions) {
 		printTimings();
 		await interactiveMode.run();
 	} else {
-		const { runPrintMode } = await import("./modes/index.js");
-		const { stopThemeWatcher } = await import("./modes/interactive/theme/theme.js");
+		const { runPrintMode } = await import("./modes/index.ts");
+		const { stopThemeWatcher } = await import("./modes/interactive/theme/theme.ts");
 		printTimings();
 		const exitCode = await runPrintMode(runtime, {
 			mode: toPrintOutputMode(appMode),

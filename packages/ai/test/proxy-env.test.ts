@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { getProxyForUrl, hasProxyEnvironment } from "../src/utils/proxy-env.js";
+import { getProxyForUrl, hasProxyEnvironment } from "../src/utils/proxy-env.ts";
 
 const PROXY_ENV_KEYS = [
 	"HTTP_PROXY",

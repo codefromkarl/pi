@@ -1,4 +1,8 @@
-import { isAutocompleteTokenBoundary, type AutocompleteProvider, type AutocompleteSuggestions } from "../autocomplete.ts";
+import {
+	type AutocompleteProvider,
+	type AutocompleteSuggestions,
+	isAutocompleteTokenBoundary,
+} from "../autocomplete.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { decodePrintableKey, matchesKey } from "../keys.ts";
 import { KillRing } from "../kill-ring.ts";
