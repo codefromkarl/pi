@@ -78,6 +78,8 @@ function isImageContentBlock(block: { type: string }): block is ImageContent {
 export interface OpenAICompletionsOptions extends StreamOptions {
 	toolChoice?: "auto" | "none" | "required" | { type: "function"; function: { name: string } };
 	reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh";
+	/** Custom token budgets for thinking levels (token-based providers only) */
+	thinkingBudgets?: import("../types.ts").ThinkingBudgets;
 }
 
 interface OpenAICompatCacheControl {
@@ -574,6 +576,14 @@ function buildParams(
 		if (options?.reasoningEffort) {
 			(params as any).reasoning_effort =
 				model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
+		}
+	} else if (compat.thinkingFormat === "xfyun" && model.reasoning) {
+		if (options?.reasoningEffort) {
+			const level = options.reasoningEffort === "xhigh" ? "high" : options.reasoningEffort;
+			const defaultBudgets = { minimal: 1024, low: 2048, medium: 8192, high: 16384 };
+			const budgets = { ...defaultBudgets, ...options.thinkingBudgets };
+			const budgetTokens = budgets[level] ?? 16384;
+			(params as any).thinking = { budget_tokens: budgetTokens };
 		}
 	} else if (compat.thinkingFormat === "openrouter" && model.reasoning) {
 		// OpenRouter normalizes reasoning across providers via a nested reasoning object.
@@ -1097,6 +1107,7 @@ function detectCompat(model: Model<"openai-completions">): ResolvedOpenAIComplet
 
 	const isGrok = provider === "xai" || baseUrl.includes("api.x.ai");
 	const isDeepSeek = provider === "deepseek" || baseUrl.includes("deepseek.com");
+	const isXfyun = provider === "xfyun" || baseUrl.includes("xf-yun.com");
 	const cacheControlFormat = provider === "openrouter" && model.id.startsWith("anthropic/") ? "anthropic" : undefined;
 
 	return {
@@ -1115,9 +1126,11 @@ function detectCompat(model: Model<"openai-completions">): ResolvedOpenAIComplet
 				? "zai"
 				: isTogether
 					? "together"
-					: provider === "openrouter" || baseUrl.includes("openrouter.ai")
-						? "openrouter"
-						: "openai",
+					: isXfyun
+						? "xfyun"
+						: provider === "openrouter" || baseUrl.includes("openrouter.ai")
+							? "openrouter"
+							: "openai",
 		openRouterRouting: {},
 		vercelGatewayRouting: {},
 		zaiToolStream: false,
