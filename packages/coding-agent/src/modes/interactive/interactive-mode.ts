@@ -4030,7 +4030,7 @@ export class InteractiveMode {
 			return this.session.scopedModels.map((scoped) => scoped.model);
 		}
 
-		this.session.modelRegistry.refresh();
+		await this.session.modelRegistry.refresh();
 		try {
 			return await this.session.modelRegistry.getAvailable();
 		} catch {
@@ -4111,7 +4111,7 @@ export class InteractiveMode {
 
 	private async showModelsSelector(): Promise<void> {
 		// Get all available models
-		this.session.modelRegistry.refresh();
+		await this.session.modelRegistry.refresh();
 		const allModels = this.session.modelRegistry.getAvailable();
 
 		if (allModels.length === 0) {
@@ -4589,7 +4589,7 @@ export class InteractiveMode {
 
 					try {
 						this.session.modelRegistry.authStorage.logout(providerOption.id);
-						this.session.modelRegistry.refresh();
+						await this.session.modelRegistry.refresh();
 						await this.updateAvailableProviderCount();
 						const message =
 							providerOption.authType === "oauth"
@@ -4615,7 +4615,7 @@ export class InteractiveMode {
 		authType: "oauth" | "api_key",
 		previousModel: Model<any> | undefined,
 	): Promise<void> {
-		this.session.modelRegistry.refresh();
+		await this.session.modelRegistry.refresh();
 
 		const actionLabel = authType === "oauth" ? `Logged in to ${providerName}` : `Saved API key for ${providerName}`;
 

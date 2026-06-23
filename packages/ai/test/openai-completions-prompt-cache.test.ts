@@ -139,14 +139,16 @@ describe("openai-completions prompt caching", () => {
 		expect(payload?.prompt_cache_retention).toBeUndefined();
 	});
 
-	it("omits prompt cache fields for non-OpenAI base URLs without compatible long retention", async () => {
+	it("sends prompt_cache_key but omits prompt_cache_retention for non-OpenAI base URLs without compatible long retention", async () => {
 		const model = createModel({
 			baseUrl: "https://proxy.example.com/v1",
 			compat: { supportsLongCacheRetention: false },
 		});
 		const { payload } = await captureRequest({ cacheRetention: "long", sessionId: "session-proxy" }, model);
 
-		expect(payload?.prompt_cache_key).toBeUndefined();
+		// prompt_cache_key now always sent when cacheRetention !== "none"
+		expect(payload?.prompt_cache_key).toBe("session-proxy");
+		// prompt_cache_retention still requires supportsLongCacheRetention
 		expect(payload?.prompt_cache_retention).toBeUndefined();
 	});
 

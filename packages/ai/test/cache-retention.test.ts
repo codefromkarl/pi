@@ -406,7 +406,31 @@ describe("Cache Retention (PI_CACHE_RETENTION)", () => {
 			};
 		}
 
-		it("should set prompt_cache_retention for non-api.openai.com baseUrl by default", async () => {
+		it("should set prompt_cache_key for non-api.openai.com baseUrl by default (short retention)", async () => {
+			let capturedPayload: any = null;
+
+			try {
+				const s = streamOpenAICompletions(createCompletionsModel(), context, {
+					apiKey: "fake-key",
+					sessionId: "session-short",
+					onPayload: stopAfterPayload((payload) => {
+						capturedPayload = payload;
+					}),
+				});
+
+				for await (const event of s) {
+					if (event.type === "error") break;
+				}
+			} catch {
+				// Expected to fail
+			}
+
+			expect(capturedPayload).not.toBeNull();
+			expect(capturedPayload.prompt_cache_key).toBe("session-short");
+			expect(capturedPayload.prompt_cache_retention).toBeUndefined();
+		});
+
+		it("should set prompt_cache_retention for non-api.openai.com baseUrl with long retention", async () => {
 			let capturedPayload: any = null;
 
 			try {
@@ -431,7 +455,7 @@ describe("Cache Retention (PI_CACHE_RETENTION)", () => {
 			expect(capturedPayload.prompt_cache_retention).toBe("24h");
 		});
 
-		it("should omit prompt_cache_retention when supportsLongCacheRetention is false", async () => {
+		it("should set prompt_cache_key but omit prompt_cache_retention when supportsLongCacheRetention is false", async () => {
 			let capturedPayload: any = null;
 
 			try {
@@ -439,6 +463,33 @@ describe("Cache Retention (PI_CACHE_RETENTION)", () => {
 					apiKey: "fake-key",
 					cacheRetention: "long",
 					sessionId: "session-completions-false",
+					onPayload: stopAfterPayload((payload) => {
+						capturedPayload = payload;
+					}),
+				});
+
+				for await (const event of s) {
+					if (event.type === "error") break;
+				}
+			} catch {
+				// Expected to fail
+			}
+
+			expect(capturedPayload).not.toBeNull();
+			// prompt_cache_key always sent when cacheRetention !== "none"
+			expect(capturedPayload.prompt_cache_key).toBe("session-completions-false");
+			// prompt_cache_retention requires supportsLongCacheRetention
+			expect(capturedPayload.prompt_cache_retention).toBeUndefined();
+		});
+
+		it("should omit prompt_cache_key when cacheRetention is none", async () => {
+			let capturedPayload: any = null;
+
+			try {
+				const s = streamOpenAICompletions(createCompletionsModel(), context, {
+					apiKey: "fake-key",
+					cacheRetention: "none",
+					sessionId: "session-none",
 					onPayload: stopAfterPayload((payload) => {
 						capturedPayload = payload;
 					}),

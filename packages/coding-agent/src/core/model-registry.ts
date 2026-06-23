@@ -195,6 +195,7 @@ const ProviderConfigSchema = Type.Object({
 	authHeader: Type.Optional(Type.Boolean()),
 	models: Type.Optional(Type.Array(ModelDefinitionSchema)),
 	modelOverrides: Type.Optional(Type.Record(Type.String(), ModelOverrideSchema)),
+	autoDiscover: Type.Optional(Type.Boolean()),
 });
 
 const ModelsConfigSchema = Type.Object({
@@ -204,6 +205,28 @@ const ModelsConfigSchema = Type.Object({
 const validateModelsConfig = Compile(ModelsConfigSchema);
 
 type ModelsConfig = Static<typeof ModelsConfigSchema>;
+
+/** OpenAI /v1/models response item */
+interface RemoteModelItem {
+	id: string;
+	object?: string;
+	created?: number;
+	owned_by?: string;
+}
+
+interface RemoteModelsResponse {
+	object?: string;
+	data?: RemoteModelItem[];
+}
+
+/** Default values used for auto-discovered models when the remote endpoint provides no metadata */
+const AUTO_DISCOVER_DEFAULTS = {
+	reasoning: false,
+	input: ["text"] as ("text" | "image")[],
+	contextWindow: 128000,
+	maxTokens: 16384,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+};
 
 function formatValidationPath(error: TLocalizedValidationError): string {
 	if (error.keyword === "required") {
@@ -344,7 +367,6 @@ export class ModelRegistry {
 	private constructor(authStorage: AuthStorage, modelsJsonPath: string | undefined) {
 		this.authStorage = authStorage;
 		this.modelsJsonPath = modelsJsonPath ? normalizePath(modelsJsonPath) : undefined;
-		this.loadModels();
 	}
 
 	static create(authStorage: AuthStorage, modelsJsonPath: string = join(getAgentDir(), "models.json")): ModelRegistry {
@@ -356,9 +378,17 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Initialize the registry by loading models. Must be called after construction.
+	 * Separated from the constructor to support async auto-discovery.
+	 */
+	async init(): Promise<void> {
+		await this.loadModels();
+	}
+
+	/**
 	 * Reload models from disk (built-in + custom from models.json).
 	 */
-	refresh(): void {
+	async refresh(): Promise<void> {
 		this.providerRequestConfigs.clear();
 		this.modelRequestHeaders.clear();
 		this.loadError = undefined;
@@ -367,7 +397,7 @@ export class ModelRegistry {
 		resetApiProviders();
 		resetOAuthProviders();
 
-		this.loadModels();
+		await this.loadModels();
 
 		for (const [providerName, config] of this.registeredProviders.entries()) {
 			this.applyProviderConfig(providerName, config);
@@ -381,14 +411,14 @@ export class ModelRegistry {
 		return this.loadError;
 	}
 
-	private loadModels(): void {
+	private async loadModels(): Promise<void> {
 		// Load custom models and overrides from models.json
 		const {
 			models: customModels,
 			overrides,
 			modelOverrides,
 			error,
-		} = this.modelsJsonPath ? this.loadCustomModels(this.modelsJsonPath) : emptyCustomModelsResult();
+		} = this.modelsJsonPath ? await this.loadCustomModels(this.modelsJsonPath) : emptyCustomModelsResult();
 
 		if (error) {
 			this.loadError = error;
@@ -397,6 +427,15 @@ export class ModelRegistry {
 
 		const builtInModels = this.loadBuiltInModels(overrides, modelOverrides);
 		let combined = this.mergeCustomModels(builtInModels, customModels);
+
+		// Apply modelOverrides to custom models (auto-discovered models, etc.)
+		for (const [providerName, perModelOverrides] of modelOverrides) {
+			combined = combined.map((m) => {
+				if (m.provider !== providerName) return m;
+				const override = perModelOverrides.get(m.id);
+				return override ? applyModelOverride(m, override) : m;
+			});
+		}
 
 		// Let OAuth providers modify their models (e.g., update baseUrl)
 		for (const oauthProvider of this.authStorage.getOAuthProviders()) {
@@ -456,7 +495,7 @@ export class ModelRegistry {
 		return merged;
 	}
 
-	private loadCustomModels(modelsJsonPath: string): CustomModelsResult {
+	private async loadCustomModels(modelsJsonPath: string): Promise<CustomModelsResult> {
 		if (!existsSync(modelsJsonPath)) {
 			return emptyCustomModelsResult();
 		}
@@ -500,7 +539,7 @@ export class ModelRegistry {
 				}
 			}
 
-			return { models: this.parseModels(config), overrides, modelOverrides, error: undefined };
+			return { models: await this.parseModels(config), overrides, modelOverrides, error: undefined };
 		} catch (error) {
 			if (error instanceof SyntaxError) {
 				return emptyCustomModelsResult(`Failed to parse models.json: ${error.message}\n\nFile: ${modelsJsonPath}`);
@@ -522,6 +561,20 @@ export class ModelRegistry {
 				providerConfig.modelOverrides && Object.keys(providerConfig.modelOverrides).length > 0;
 
 			if (models.length === 0) {
+				// autoDiscover: fetch models from the remote endpoint
+				if (providerConfig.autoDiscover) {
+					if (!providerConfig.baseUrl) {
+						throw new Error(`Provider ${providerName}: "baseUrl" is required when autoDiscover is enabled.`);
+					}
+					if (!providerConfig.apiKey && !isBuiltIn) {
+						throw new Error(`Provider ${providerName}: "apiKey" is required when autoDiscover is enabled.`);
+					}
+					if (!providerConfig.api && !isBuiltIn) {
+						throw new Error(`Provider ${providerName}: "api" is required when autoDiscover is enabled.`);
+					}
+					// Validation passed — auto-discovered models don't need manual model validation
+					continue;
+				}
 				// Override-only config: needs baseUrl, headers, compat, modelOverrides, or some combination.
 				if (!providerConfig.baseUrl && !providerConfig.headers && !providerConfig.compat && !hasModelOverrides) {
 					throw new Error(
@@ -560,7 +613,7 @@ export class ModelRegistry {
 		}
 	}
 
-	private parseModels(config: ModelsConfig): Model<Api>[] {
+	private async parseModels(config: ModelsConfig): Promise<Model<Api>[]> {
 		const models: Model<Api>[] = [];
 		const builtInProviders = new Set<string>(getProviders());
 
@@ -577,10 +630,41 @@ export class ModelRegistry {
 		};
 
 		for (const [providerName, providerConfig] of Object.entries(config.providers)) {
+			const builtInDefaults = getBuiltInDefaults(providerName);
+
+			// Auto-discover models from remote endpoint
+			if (providerConfig.autoDiscover) {
+				const api = providerConfig.api ?? builtInDefaults?.api;
+				const baseUrl = providerConfig.baseUrl ?? builtInDefaults?.baseUrl;
+				if (!api || !baseUrl) continue;
+
+				try {
+					const discoveredModels = await this.fetchRemoteModels(providerName, baseUrl);
+					for (const remote of discoveredModels) {
+						models.push({
+							id: remote.id,
+							name: remote.id,
+							api: api as Api,
+							provider: providerName,
+							baseUrl,
+							reasoning: AUTO_DISCOVER_DEFAULTS.reasoning,
+							input: AUTO_DISCOVER_DEFAULTS.input,
+							cost: AUTO_DISCOVER_DEFAULTS.cost,
+							contextWindow: AUTO_DISCOVER_DEFAULTS.contextWindow,
+							maxTokens: AUTO_DISCOVER_DEFAULTS.maxTokens,
+							headers: undefined,
+							compat: mergeCompat(providerConfig.compat, undefined),
+						} as Model<Api>);
+					}
+				} catch (err) {
+					// Log the error but don't fail — previously loaded models remain
+					this.loadError = `Failed to auto-discover models for ${providerName}: ${err instanceof Error ? err.message : String(err)}`;
+				}
+				continue;
+			}
+
 			const modelDefs = providerConfig.models ?? [];
 			if (modelDefs.length === 0) continue; // Override-only, no custom models
-
-			const builtInDefaults = getBuiltInDefaults(providerName);
 
 			for (const modelDef of modelDefs) {
 				const api = modelDef.api ?? providerConfig.api ?? builtInDefaults?.api;
@@ -612,6 +696,30 @@ export class ModelRegistry {
 		}
 
 		return models;
+	}
+
+	/**
+	 * Fetch model list from a remote OpenAI-compatible /v1/models endpoint.
+	 */
+	private async fetchRemoteModels(providerName: string, baseUrl: string): Promise<RemoteModelItem[]> {
+		const url = `${baseUrl.replace(/\/$/, "")}/models`;
+		const providerConfig = this.providerRequestConfigs.get(providerName);
+		const apiKey = providerConfig?.apiKey
+			? resolveConfigValueOrThrow(providerConfig.apiKey, `API key for provider "${providerName}"`)
+			: undefined;
+
+		const headers: Record<string, string> = { "Content-Type": "application/json" };
+		if (apiKey) {
+			headers.Authorization = `Bearer ${apiKey}`;
+		}
+
+		const response = await fetch(url, { headers, signal: AbortSignal.timeout(10000) });
+		if (!response.ok) {
+			throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+		}
+
+		const body = (await response.json()) as RemoteModelsResponse;
+		return body.data ?? [];
 	}
 
 	/**
@@ -811,7 +919,7 @@ export class ModelRegistry {
 	unregisterProvider(providerName: string): void {
 		if (!this.registeredProviders.has(providerName)) return;
 		this.registeredProviders.delete(providerName);
-		this.refresh();
+		void this.refresh();
 	}
 
 	/**
