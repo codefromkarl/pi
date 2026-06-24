@@ -5,10 +5,10 @@
  * Works as a global single-file extension.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -28,6 +28,14 @@ interface Detector {
 
 // ---- Skills from .agents/skills/ (非 Claude skills store, pi auto-discovers) ----
 const AGENTS_SKILLS_BASE = join(homedir(), ".agents", "skills");
+const GLOBAL_PI_TRELLIS_AGENT_BASE = join(homedir(), ".pi", "agent", "agents");
+
+interface PiAgentConfig {
+	name: string;
+	systemPrompt: string;
+	tools?: string[];
+	model?: string;
+}
 
 interface TrellisSkillConfig {
 	alwaysSkills: string[];
@@ -479,6 +487,96 @@ function buildAgentPrompt(
 	]
 		.filter(Boolean)
 		.join("\n");
+}
+
+function parseAgentFrontmatter(raw: string): { frontmatter: Record<string, string>; body: string } {
+	if (!raw.startsWith("---\n")) return { frontmatter: {}, body: raw };
+	const end = raw.indexOf("\n---", 4);
+	if (end === -1) return { frontmatter: {}, body: raw };
+	const block = raw.slice(4, end).trim();
+	const body = raw.slice(end + 4).replace(/^\n/, "");
+	const frontmatter: Record<string, string> = {};
+	for (const line of block.split("\n")) {
+		const index = line.indexOf(":");
+		if (index <= 0) continue;
+		frontmatter[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+	}
+	return { frontmatter, body };
+}
+
+function loadPiTrellisAgent(root: string, agentType: string): PiAgentConfig | null {
+	const candidates = [
+		join(root, ".pi", "agents", `${agentType}.md`),
+		join(GLOBAL_PI_TRELLIS_AGENT_BASE, `${agentType}.md`),
+	];
+	const filePath = candidates.find((candidate) => existsSync(candidate));
+	if (!filePath) return null;
+	const parsed = parseAgentFrontmatter(readFileSync(filePath, "utf-8"));
+	const tools = parsed.frontmatter.tools
+		?.split(",")
+		.map((tool) => tool.trim())
+		.filter(Boolean);
+	return {
+		name: parsed.frontmatter.name || agentType,
+		systemPrompt: parsed.body,
+		tools: tools && tools.length > 0 ? tools : undefined,
+		model: parsed.frontmatter.model || undefined,
+	};
+}
+
+function extractFinalAssistantText(jsonl: string): string {
+	let finalText = "";
+	for (const line of jsonl.split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			const event = JSON.parse(line);
+			if (event.type !== "message_end" || !event.message || event.message.role !== "assistant") continue;
+			for (const part of event.message.content || []) {
+				if (part.type === "text" && typeof part.text === "string") finalText = part.text;
+			}
+		} catch {}
+	}
+	return finalText;
+}
+
+function runPiSubagent(
+	agent: PiAgentConfig,
+	prompt: string,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<{ exitCode: number; stdout: string; stderr: string; finalText: string }> {
+	return new Promise((resolveResult) => {
+		const tmpDir = mkdtempSync(join(tmpdir(), "pi-trellis-subagent-"));
+		const promptPath = join(tmpDir, `${agent.name.replace(/[^A-Za-z0-9_.-]/g, "_")}.md`);
+		writeFileSync(promptPath, agent.systemPrompt, { encoding: "utf-8", mode: 0o600 });
+		const args = ["--mode", "json", "-p", "--no-session", "--append-system-prompt", promptPath];
+		if (agent.model) args.push("--model", agent.model);
+		if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
+		args.push(prompt);
+
+		const proc = spawn("pi", args, { cwd, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		proc.stdout.on("data", (data) => {
+			stdout += data.toString();
+		});
+		proc.stderr.on("data", (data) => {
+			stderr += data.toString();
+		});
+		proc.on("close", (code) => {
+			rmSync(tmpDir, { recursive: true, force: true });
+			resolveResult({ exitCode: code ?? 0, stdout, stderr, finalText: extractFinalAssistantText(stdout) });
+		});
+		proc.on("error", (error) => {
+			rmSync(tmpDir, { recursive: true, force: true });
+			resolveResult({ exitCode: 1, stdout, stderr: stderr + String(error), finalText: "" });
+		});
+		if (signal) {
+			const kill = () => proc.kill("SIGTERM");
+			if (signal.aborted) kill();
+			else signal.addEventListener("abort", kill, { once: true });
+		}
+	});
 }
 
 function getRelevantSkillNames(cwd: string): string[] {
@@ -1087,19 +1185,126 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 	});
 
 	// =========================================================================
+	// trellis_subagent 工具：真正使用 pi 子进程执行 Trellis agent
+	// =========================================================================
+
+	const TrellisSubagentTask = Type.Object({
+		agent_type: Type.String({ description: "trellis-implement | trellis-check | trellis-research" }),
+		task: Type.String({ description: "Task prompt for the Pi Trellis sub-agent" }),
+		task_dir: Type.Optional(Type.String({ description: "Task directory for context injection" })),
+	});
+
+	pi.registerTool({
+		name: "trellis_subagent",
+		label: "Trellis Pi Sub-Agent",
+		description:
+			"Execute Trellis sub-agents using isolated Pi subprocesses. " +
+			"Use this instead of `trellis channel spawn --provider claude/codex` when running in Pi. " +
+			"Supports single, parallel, and chain modes. Agent types: trellis-implement, trellis-check, trellis-research.",
+		parameters: Type.Object({
+			agent_type: Type.Optional(Type.String({ description: "Single mode agent type" })),
+			task: Type.Optional(Type.String({ description: "Single mode task prompt" })),
+			task_dir: Type.Optional(Type.String({ description: "Single mode task directory" })),
+			tasks: Type.Optional(Type.Array(TrellisSubagentTask, { description: "Parallel mode tasks" })),
+			chain: Type.Optional(
+				Type.Array(TrellisSubagentTask, {
+					description: "Sequential chain mode tasks; {previous} is replaced with prior output",
+				}),
+			),
+		}),
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			const projectRoot = findProjectRoot(ctx.cwd);
+			if (!projectRoot)
+				return {
+					content: [{ type: "text", text: "No project root found" }],
+					details: { error: "no_project_root" },
+				};
+
+			const root = projectRoot;
+			const hasSingle = Boolean(params.agent_type && params.task);
+			const hasParallel = Boolean(params.tasks && params.tasks.length > 0);
+			const hasChain = Boolean(params.chain && params.chain.length > 0);
+			if (Number(hasSingle) + Number(hasParallel) + Number(hasChain) !== 1) {
+				return {
+					content: [{ type: "text", text: "Provide exactly one mode: agent_type+task, tasks[], or chain[]." }],
+					details: { error: "invalid_mode" },
+				};
+			}
+
+			async function runItem(item: { agent_type: string; task: string; task_dir?: string }, previous?: string) {
+				const agent = loadPiTrellisAgent(root, item.agent_type);
+				if (!agent) {
+					return {
+						agent_type: item.agent_type,
+						exitCode: 1,
+						finalText: "",
+						stderr: `Missing Pi agent file for ${item.agent_type} in ${join(root, ".pi", "agents")} or ${GLOBAL_PI_TRELLIS_AGENT_BASE}`,
+					};
+				}
+				const { absTaskDir, error } = resolveTaskDir(item.task_dir, ctx.cwd, root);
+				if (error) return { agent_type: item.agent_type, exitCode: 1, finalText: "", stderr: error };
+				const jsonlPath = join(absTaskDir, `${item.agent_type === "trellis-check" ? "check" : "implement"}.jsonl`);
+				const context = gatherTaskContext(absTaskDir, root, jsonlPath);
+				const changedFiles =
+					item.agent_type === "trellis-check"
+						? (spawnSync("git", ["diff", "--name-only"], { cwd: root, encoding: "utf-8" }).stdout ?? "").trim()
+						: undefined;
+				const prompt = buildAgentPrompt(
+					item.agent_type,
+					item.task.replaceAll("{previous}", previous || ""),
+					absTaskDir,
+					context,
+					changedFiles,
+				);
+				if (onUpdate)
+					onUpdate({
+						content: [{ type: "text", text: `Running ${item.agent_type} with Pi...` }],
+						details: { agent_type: item.agent_type },
+					});
+				const result = await runPiSubagent(agent, prompt, root, signal);
+				return { agent_type: item.agent_type, ...result };
+			}
+
+			let results: any[] = [];
+			if (hasSingle && params.agent_type && params.task) {
+				results = [await runItem({ agent_type: params.agent_type, task: params.task, task_dir: params.task_dir })];
+			} else if (hasParallel && params.tasks) {
+				results = await Promise.all(params.tasks.map((item) => runItem(item)));
+			} else if (hasChain && params.chain) {
+				let previous = "";
+				for (const item of params.chain) {
+					const result = await runItem(item, previous);
+					results.push(result);
+					previous = result.finalText || result.stderr || "";
+					if (result.exitCode !== 0) break;
+				}
+			}
+
+			const summary = results
+				.map((result) =>
+					[
+						`## ${result.agent_type}`,
+						`exitCode: ${result.exitCode}`,
+						result.finalText || result.stderr || "(no output)",
+					].join("\n"),
+				)
+				.join("\n\n");
+			return { content: [{ type: "text", text: summary }], details: { results } };
+		},
+	});
+
+	// =========================================================================
 	// dispatch_subagent 工具：pi 版的 inject-subagent-context.py
-	// LLM 调用此工具 → 自动读取 JSONL + prd → 返回增强 prompt → LLM 传给 subagent
+	// LLM 调用此工具 → 自动读取 JSONL + prd → 返回增强 prompt；优先交给 trellis_subagent 执行
 	// =========================================================================
 
 	pi.registerTool({
 		name: "dispatch_subagent",
-		label: "Dispatch Trellis Sub-Agent",
+		label: "Build Trellis Sub-Agent Prompt",
 		description:
-			"Dispatch a trellis sub-agent (trellis-implement / trellis-check / trellis-research) " +
-			"with auto-injected spec context. " +
-			"Reads implement.jsonl / check.jsonl / prd.md from the active task directory, " +
-			"builds an enhanced prompt, and returns it for you to pass to the worker subagent. " +
-			"Usage: call this tool first, then use the worker subagent with the returned prompt.",
+			"Compatibility helper that builds an injected prompt for a trellis sub-agent. " +
+			"In Pi, prefer the `trellis_subagent` tool, which executes the sub-agent in an isolated Pi subprocess. " +
+			"This helper only returns the prompt for manual workflows.",
 		parameters: Type.Object({
 			agent_type: Type.String({
 				description:
@@ -1158,7 +1363,8 @@ export default function trellisExtension(pi: ExtensionAPI): void {
 							`| prd.md | ${context.prdContent ? "✅" : "❌"} |`,
 							`| info.md | ${context.infoContent ? "✅" : "❌"} |`,
 							``,
-							`Now call the worker subagent with this enhanced prompt:`,
+							`Pi default: call trellis_subagent with this agent_type/task/task_dir to execute in an isolated Pi subprocess.`,
+							`Manual prompt follows:`,
 							``,
 							"```",
 							enhancedPrompt,
