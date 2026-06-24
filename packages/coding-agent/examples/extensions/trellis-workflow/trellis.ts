@@ -524,27 +524,12 @@ function loadPiTrellisAgent(root: string, agentType: string): PiAgentConfig | nu
 	};
 }
 
-function extractFinalAssistantText(jsonl: string): string {
-	let finalText = "";
-	for (const line of jsonl.split("\n")) {
-		if (!line.trim()) continue;
-		try {
-			const event = JSON.parse(line);
-			if (event.type !== "message_end" || !event.message || event.message.role !== "assistant") continue;
-			for (const part of event.message.content || []) {
-				if (part.type === "text" && typeof part.text === "string") finalText = part.text;
-			}
-		} catch {}
-	}
-	return finalText;
-}
-
 function runPiSubagent(
 	agent: PiAgentConfig,
 	prompt: string,
 	cwd: string,
 	signal?: AbortSignal,
-): Promise<{ exitCode: number; stdout: string; stderr: string; finalText: string }> {
+): Promise<{ exitCode: number; stderr: string; finalText: string }> {
 	return new Promise((resolveResult) => {
 		const tmpDir = mkdtempSync(join(tmpdir(), "pi-trellis-subagent-"));
 		const promptPath = join(tmpDir, `${agent.name.replace(/[^A-Za-z0-9_.-]/g, "_")}.md`);
@@ -555,21 +540,48 @@ function runPiSubagent(
 		args.push(prompt);
 
 		const proc = spawn("pi", args, { cwd, shell: false, stdio: ["ignore", "pipe", "pipe"] });
-		let stdout = "";
+		// 不累积整条 stdout：子代理 --mode json 的事件流可达数百 MB，若带回 details.results
+		// 会写进 session jsonl，导致单条记录爆 4GB 堆、重开会话即崩。逐行增量提取 finalText，
+		// 单行 / stderr 设上限。
+		const MAX_PENDING_BYTES = 1 << 20; // 单条 JSON 事件行内存上限 1MB，超限丢弃
+		const MAX_STDERR_BYTES = 64 * 1024; // 只保留 stderr 末尾 64KB
+		let finalText = "";
+		let pending = "";
 		let stderr = "";
+		const consumeLine = (line: string) => {
+			if (!line.trim()) return;
+			try {
+				const event = JSON.parse(line);
+				if (event.type !== "message_end" || !event.message || event.message.role !== "assistant") return;
+				for (const part of event.message.content || []) {
+					if (part.type === "text" && typeof part.text === "string") finalText = part.text;
+				}
+			} catch {
+				/* 忽略非 JSON / 不完整行 */
+			}
+		};
 		proc.stdout.on("data", (data) => {
-			stdout += data.toString();
+			pending += data.toString();
+			let nl = pending.indexOf("\n");
+			while (nl !== -1) {
+				consumeLine(pending.slice(0, nl));
+				pending = pending.slice(nl + 1);
+				nl = pending.indexOf("\n");
+			}
+			if (pending.length > MAX_PENDING_BYTES) pending = ""; // 丢弃异常超大的未结束行
 		});
 		proc.stderr.on("data", (data) => {
 			stderr += data.toString();
+			if (stderr.length > MAX_STDERR_BYTES) stderr = stderr.slice(-MAX_STDERR_BYTES);
 		});
 		proc.on("close", (code) => {
+			consumeLine(pending);
 			rmSync(tmpDir, { recursive: true, force: true });
-			resolveResult({ exitCode: code ?? 0, stdout, stderr, finalText: extractFinalAssistantText(stdout) });
+			resolveResult({ exitCode: code ?? 0, stderr, finalText });
 		});
 		proc.on("error", (error) => {
 			rmSync(tmpDir, { recursive: true, force: true });
-			resolveResult({ exitCode: 1, stdout, stderr: stderr + String(error), finalText: "" });
+			resolveResult({ exitCode: 1, stderr: (stderr + String(error)).slice(-MAX_STDERR_BYTES), finalText });
 		});
 		if (signal) {
 			const kill = () => proc.kill("SIGTERM");

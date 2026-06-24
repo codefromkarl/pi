@@ -452,6 +452,10 @@ export function getDefaultSessionDir(cwd: string, agentDir: string = getDefaultA
 }
 
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
+// 单条 JSONL 记录允许的最大字符数。坏会话（例如把数百 MB 的子代理事件流写进一条 toolResult）
+// 会让逐行累积的 pending 撑爆 V8 堆，导致重开该会话时启动即 OOM。超过此上限的记录直接跳过，
+// 保证启动不会被单条坏记录拖垮。32MB 远高于任何正常记录，又把瞬时内存压在安全区。
+const MAX_SESSION_ENTRY_CHARS = 32 * 1024 * 1024;
 
 function parseSessionEntryLine(line: string): FileEntry | null {
 	if (!line.trim()) return null;
@@ -470,16 +474,28 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 
 	const entries: FileEntry[] = [];
 	const fd = openSync(resolvedFilePath, "r");
+	let droppedOversized = 0;
 	try {
 		const decoder = new StringDecoder("utf8");
 		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
 		let pending = "";
+		let skippingOversized = false; // 正在丢弃一条超过 MAX_SESSION_ENTRY_CHARS 的记录
 
 		while (true) {
 			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
 			if (bytesRead === 0) break;
 
-			pending += decoder.write(buffer.subarray(0, bytesRead));
+			const chunk = decoder.write(buffer.subarray(0, bytesRead));
+			if (skippingOversized) {
+				// 超大记录尚未结束：只找下一个换行，丢弃中间所有字节，避免 pending 撑爆堆
+				const nl = chunk.indexOf("\n");
+				if (nl === -1) continue;
+				skippingOversized = false;
+				pending = chunk.slice(nl + 1);
+			} else {
+				pending += chunk;
+			}
+
 			let lineStart = 0;
 			let newlineIndex = pending.indexOf("\n", lineStart);
 			while (newlineIndex !== -1) {
@@ -489,13 +505,28 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 				newlineIndex = pending.indexOf("\n", lineStart);
 			}
 			pending = pending.slice(lineStart);
+
+			if (pending.length > MAX_SESSION_ENTRY_CHARS) {
+				// 当前记录还没遇到换行就已超限：丢弃并进入跳过模式，直到读到下一个换行
+				droppedOversized++;
+				pending = "";
+				skippingOversized = true;
+			}
 		}
 
 		pending += decoder.end();
-		const finalEntry = parseSessionEntryLine(pending);
-		if (finalEntry) entries.push(finalEntry);
+		if (!skippingOversized) {
+			const finalEntry = parseSessionEntryLine(pending);
+			if (finalEntry) entries.push(finalEntry);
+		}
 	} finally {
 		closeSync(fd);
+	}
+
+	if (droppedOversized > 0) {
+		console.warn(
+			`[pi] ${resolvedFilePath}: skipped ${droppedOversized} oversized session record(s) exceeding ${MAX_SESSION_ENTRY_CHARS} chars`,
+		);
 	}
 
 	// Validate session header
